@@ -66,7 +66,8 @@ var (
 	ErrUnpriced             = errors.New("limiter: a USD cap applies but the request has no USD amount")
 	ErrUnknownReservation   = engine.ErrUnknownReservation
 	ErrReservationExpired   = engine.ErrReservationExpired
-	ErrDuplicateReservation = errors.New("limiter: request ID was already used for a finished reservation")
+	ErrDuplicateReservation = engine.ErrDuplicateRequest
+	ErrNotThisEvaluation    = engine.ErrNotThisEvaluation
 	ErrAlreadyCommitted     = engine.ErrAlreadyCommitted
 	// ErrNoBalance: a max_pct_of_balance cap applies to a request that moves
 	// value, but its share of the balance is unknown. It fails closed.
@@ -144,7 +145,7 @@ type Limiter struct {
 	rules []rule
 	store Store
 	clock func() time.Time
-	recs  map[string]*entry
+	recs  map[recKey]*entry // by (tenant, request ID): request IDs are client-chosen
 	usage map[string]*keyUsage
 	// breakers holds every open breaker, by tenant. A closed breaker has no
 	// entry. Changes are durable (and audited) before they are applied, except
@@ -165,6 +166,17 @@ type Limiter struct {
 	// limiter ever passes through.
 	afterChange func(now time.Time)
 }
+
+// recKey is what a reservation is keyed by. Records written before owners
+// were stored have tenant "": they still count, and no tenant can name them.
+type recKey struct{ tenant, id string }
+
+func keyOf(r Record) recKey { return recKey{r.Tenant, r.ID} }
+
+// owned reports whether ref may act on e: an empty Eval is the owner
+// settling (scoped by tenant and agent at the gateway), a set one must be the
+// evaluation that reserved it.
+func owned(e *entry, ref engine.ReservationRef) bool { return ref.Eval == "" || ref.Eval == e.Eval }
 
 // amount is one request's contribution. usd is nil when unpriced.
 type amount struct {
@@ -197,7 +209,7 @@ type bucket struct {
 
 // New validates the rules and rebuilds state from the store.
 func New(cfg Config) (*Limiter, error) {
-	l := &Limiter{store: cfg.Store, clock: cfg.Clock, recs: map[string]*entry{}, usage: map[string]*keyUsage{},
+	l := &Limiter{store: cfg.Store, clock: cfg.Clock, recs: map[recKey]*entry{}, usage: map[string]*keyUsage{},
 		breakers: map[string]*model.BreakerStatus{}, quorum: cfg.BreakerQuorum, approvers: cfg.Approvers, log: cfg.Logger}
 	if l.store == nil {
 		l.store = MemStore{}
@@ -433,23 +445,26 @@ func checkTx(r rule, amt amount, er model.EnrichedRequest) error {
 }
 
 // Reserve implements engine.Limiter: all caps checked on all keys, then all
-// keys updated, or nothing.
-func (l *Limiter) Reserve(ctx context.Context, id string, er model.EnrichedRequest, ttl time.Duration, ae *model.AuditEntry) error {
+// keys updated, or nothing. A (tenant, request ID) already reserved, live or
+// finished, is ErrDuplicateReservation: a reused ID never shares another
+// evaluation's reservation, whatever its payload.
+func (l *Limiter) Reserve(ctx context.Context, ref engine.ReservationRef, er model.EnrichedRequest, ttl time.Duration, ae *model.AuditEntry) error {
 	if ttl <= 0 {
 		return errors.New("limiter: ttl must be positive")
+	}
+	if ref.ID == "" || ref.Tenant != er.Request.Tenant {
+		return errors.New("limiter: reservation must name the request's tenant and ID")
 	}
 	amt, err := amountOf(er)
 	if err != nil {
 		return err
 	}
-	l.lockSettled(ctx, id)
+	id, k := ref.ID, recKey{ref.Tenant, ref.ID}
+	l.lockSettled(ctx, k)
 	defer l.mu.Unlock() // re-taken after each durable write
 	now := l.clock()
 	l.sweep(now)
-	if e, ok := l.recs[id]; ok {
-		if e.State == StateReserved && e.counted {
-			return nil // idempotent: already holding capacity for this request
-		}
+	if e, ok := l.recs[k]; ok {
 		return fmt.Errorf("%w: %s (%s)", ErrDuplicateReservation, id, e.State)
 	}
 	tenant := er.Request.Tenant
@@ -487,7 +502,7 @@ func (l *Limiter) Reserve(ctx context.Context, id string, er model.EnrichedReque
 	rec := Record{
 		ID: id, Keys: keyList, Count: amt.count, Units: amt.units.String(),
 		Created: now, Expires: now.Add(ttl), State: StateReserved,
-		Tenant: er.Request.Tenant, Agent: er.Request.Actor.AgentID,
+		Tenant: er.Request.Tenant, Agent: er.Request.Actor.AgentID, Eval: ref.Eval,
 	}
 	if amt.usd != nil {
 		rec.USDMicro = amt.usd.String()
@@ -513,8 +528,8 @@ func (l *Limiter) Reserve(ctx context.Context, id string, er model.EnrichedReque
 		if werr != nil {
 			l.subtract(e)
 			e.State = StateReleased // in memory only: never written, so never counted again
-			if l.recs[id] == e {
-				delete(l.recs, id)
+			if l.recs[k] == e {
+				delete(l.recs, k)
 			}
 		}
 		l.settled(e)
@@ -562,15 +577,15 @@ func (l *Limiter) settled(e *entry) {
 	}
 }
 
-// lockSettled takes l.mu once no write for id is in flight, so an operation
+// lockSettled takes l.mu once no write for k is in flight, so an operation
 // on a record never acts on a state that is not yet durable. Writes queued in
 // the caller's own unit (the same evaluation: reserve, then commit or
 // release) do not block it: they commit or fail together.
-func (l *Limiter) lockSettled(ctx context.Context, id string) {
+func (l *Limiter) lockSettled(ctx context.Context, k recKey) {
 	u := store.UnitFrom(ctx)
 	l.mu.Lock()
 	for {
-		e, ok := l.recs[id]
+		e, ok := l.recs[k]
 		if !ok || e.settling == nil || (u != nil && e.unit == u) {
 			return
 		}
@@ -583,15 +598,20 @@ func (l *Limiter) lockSettled(ctx context.Context, id string) {
 
 // Commit records that the action was broadcast. Committing after expiry
 // still records the spend (loss bounding must count what happened) and
-// returns ErrReservationExpired.
-func (l *Limiter) Commit(ctx context.Context, id, txRef string, ae *model.AuditEntry) error {
-	l.lockSettled(ctx, id)
+// returns ErrReservationExpired. A ref with an Eval commits only the
+// reservation that evaluation made (ErrNotThisEvaluation otherwise).
+func (l *Limiter) Commit(ctx context.Context, ref engine.ReservationRef, txRef string, ae *model.AuditEntry) error {
+	id := ref.ID
+	l.lockSettled(ctx, recKey{ref.Tenant, id})
 	defer l.mu.Unlock() // re-taken after each durable write
 	now := l.clock()
 	l.sweep(now)
-	e, ok := l.recs[id]
+	e, ok := l.recs[recKey{ref.Tenant, id}]
 	if !ok || e.State == StateReleased {
 		return fmt.Errorf("%w: %s", ErrUnknownReservation, id)
+	}
+	if !owned(e, ref) {
+		return fmt.Errorf("%w: %s", ErrNotThisEvaluation, id)
 	}
 	if e.State == StateCommitted {
 		if e.TxRef == txRef {
@@ -636,15 +656,21 @@ func (l *Limiter) Commit(ctx context.Context, id, txRef string, ae *model.AuditE
 
 // Release frees a live reservation. Releasing one already released is a
 // no-op (nothing changes, so nothing is written or audited): retries are safe.
-func (l *Limiter) Release(ctx context.Context, id string, ae *model.AuditEntry) error {
-	l.lockSettled(ctx, id)
+// A ref with an Eval releases only the reservation that evaluation made: a
+// late release from another evaluation reusing the ID is ErrNotThisEvaluation
+// and changes nothing.
+func (l *Limiter) Release(ctx context.Context, ref engine.ReservationRef, ae *model.AuditEntry) error {
+	id := ref.ID
+	l.lockSettled(ctx, recKey{ref.Tenant, id})
 	defer l.mu.Unlock() // re-taken after each durable write
 	now := l.clock()
 	l.sweep(now)
-	e, ok := l.recs[id]
+	e, ok := l.recs[recKey{ref.Tenant, id}]
 	switch {
 	case !ok:
 		return fmt.Errorf("%w: %s", ErrUnknownReservation, id)
+	case !owned(e, ref):
+		return fmt.Errorf("%w: %s", ErrNotThisEvaluation, id)
 	case e.State == StateReleased:
 		return nil
 	case e.State == StateCommitted:
@@ -670,16 +696,19 @@ func (l *Limiter) Release(ctx context.Context, id string, ae *model.AuditEntry) 
 	return err
 }
 
-// Owner implements engine.Limiter: the tenant and agent a reservation (live,
+// Owner implements engine.Limiter: the agent a tenant's reservation (live,
 // committed or released, while retained) was made for.
-func (l *Limiter) Owner(id string) (tenant, agent string, ok bool) {
+func (l *Limiter) Owner(tenant, id string) (agent string, ok bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	e, ok := l.recs[id]
-	if !ok || e.Tenant == "" {
-		return "", "", false // records written before owners were stored have none: fail closed
+	if tenant == "" {
+		return "", false // records written before owners were stored have none: fail closed
 	}
-	return e.Tenant, e.Agent, true
+	e, ok := l.recs[recKey{tenant, id}]
+	if !ok {
+		return "", false
+	}
+	return e.Agent, true
 }
 
 // applies reports whether rule r covers request er. Destination rules skip
@@ -870,7 +899,7 @@ var retention = Windows[len(Windows)-1] + granularity(len(Windows)-1) + model.Ma
 // track indexes a new record. Records arrive in creation order (the clock is
 // monotonic per process; Load sorts), so byTime stays sorted.
 func (l *Limiter) track(e *entry) {
-	l.recs[e.ID] = e
+	l.recs[keyOf(e.Record)] = e
 	l.byTime = append(l.byTime, e)
 	if e.State == StateReserved {
 		heap.Push(&l.expiry, e)
@@ -894,8 +923,8 @@ func (l *Limiter) sweep(now time.Time) {
 		if e.counted {
 			l.subtract(e) // committed spend older than every window
 		}
-		if l.recs[e.ID] == e { // not a failed write whose ID was reserved again
-			delete(l.recs, e.ID)
+		if l.recs[keyOf(e.Record)] == e { // not a failed write whose ID was reserved again
+			delete(l.recs, keyOf(e.Record))
 			forget = append(forget, e.Record)
 		}
 		n++

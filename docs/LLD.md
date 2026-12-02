@@ -49,9 +49,9 @@ As implemented in `internal/engine` (CS-104). Components are consumed through th
 ```go
 // engine.Engine implements gateway.Evaluator. Evaluate always returns a decision.
 Evaluate(ctx, model.ActionRequest) (model.Decision, error)
-Commit(ctx, requestID, txRef string) error   // POST /v1/actions/{id}/commit (CS-105)
-Release(ctx, requestID, reason string) error // POST /v1/actions/{id}/release
-Owner(requestID string) (tenant, agent string, ok bool) // who may settle it
+Commit(ctx, tenant, requestID, txRef string) error   // POST /v1/actions/{id}/commit (CS-105)
+Release(ctx, tenant, requestID, reason string) error // POST /v1/actions/{id}/release
+Owner(tenant, requestID string) (agent string, ok bool) // who may settle it
 // Escalation lifecycle (CS-151/152, §9): approve re-runs; exec (gatekeeper: sign + commit) runs on allow
 // with the recorded requester identity, which the token binds (decision-token v2), not the approver.
 // sig is an Ed25519-signed envelope (spec/approval-signature-v1.md); Approvers + ApprovalQuorum set M of N.
@@ -73,10 +73,11 @@ type Policy interface {
 type Limiter interface { // derives its own keys/amounts from the enriched request
     // Each call carries the audit record describing it, written in the SAME
     // transaction as the state change (failure wraps ErrAuditUnavailable).
-    Reserve(ctx, id string, req model.EnrichedRequest, ttl time.Duration, rec *model.AuditEntry) error // ErrCapExceeded, ErrCircuitOpen
-    Commit(ctx, id, txRef string, rec *model.AuditEntry) error
-    Release(ctx, id string, rec *model.AuditEntry) error // ErrUnknownReservation / ErrReservationExpired: nothing held
-    Owner(id string) (tenant, agent string, ok bool)     // the reservation's requester (CS-105)
+    // ref = ReservationRef{Tenant, ID, Eval}: keyed by (tenant, request ID); Eval is the evaluation (§7.3a).
+    Reserve(ctx, ref ReservationRef, req model.EnrichedRequest, ttl time.Duration, rec *model.AuditEntry) error // ErrCapExceeded, ErrCircuitOpen, ErrDuplicateRequest
+    Commit(ctx, ref ReservationRef, txRef string, rec *model.AuditEntry) error
+    Release(ctx, ref ReservationRef, rec *model.AuditEntry) error // ErrUnknownReservation / ErrReservationExpired: nothing held; ErrNotThisEvaluation: another's, untouched
+    Owner(tenant, id string) (agent string, ok bool)              // the reservation's requester (CS-105)
 }
 type PendingStore interface { // escalations; Put writes the record AND its audit record in one transaction
     Put(ctx, e PendingEscalation, rec *model.AuditEntry) error
@@ -238,7 +239,7 @@ Canonicalisation: RFC 8785 (JCS).
 |---|---|---|
 | POST | `/v1/evaluate` | Evaluate an ActionRequest. Returns the Decision for every outcome: `200` allow (+ signed tx in gatekeeper mode), `202` escalate (with `escalation_id`), `403` deny. |
 | GET | `/v1/decisions/{request_id}` | Poll an escalation (CS-152): `model.EscalationStatus` (`spec/schemas/escalation_status.v1.schema.json`) with `state` pending / allowed / denied / expired and the decision. Status as safe as evaluate's: `202` pending, `200` allowed (decision carries the token, and the signed tx in gatekeeper mode), `403` denied or expired. Visible to the requester (evaluate key, same tenant and agent) and its tenant's approvers; anyone else gets `404`. A pending escalation past its window is resolved as expired (audited) when polled. |
-| POST | `/v1/actions/{request_id}/commit` | `{"tx_ref": "0x…"}`: report the broadcast tx → commit reservation (CS-105). `200 {"state":"committed"}`; same tx_ref again `200` (idempotent); a lapsed reservation still records the spend (`200`, `"late": true`); another tx_ref `409 CONFLICT`; released/unknown `404` |
+| POST | `/v1/actions/{request_id}/commit` | `{"tx_ref": "0x…"}`: report the broadcast tx → commit the reservation (CS-105). The id is looked up under the caller's authenticated tenant only (§7.3a). `200 {"state":"committed"}`; same tx_ref again `200` (idempotent); a lapsed reservation still records the spend (`200`, `"late": true`); another tx_ref `409 CONFLICT`; released/unknown `404` |
 | POST | `/v1/actions/{request_id}/release` | Optional `{"reason": "…"}`: abandon → release reservation. `200 {"state":"released"}`; again `200` (no-op, nothing audited); committed `409 CONFLICT`; lapsed `410 RESERVATION_EXPIRED`; unknown `404` |
 | GET | `/v1/approvals/{escalation_id}` | What to sign (CS-151, CS-153): `{escalation_id, payload_hash, policy_bundle_hash, tenant, max_expiry}` for a pending escalation (`policy_bundle_hash` is the active bundle); resolved or unknown `404` |
 | POST | `/v1/approvals/{escalation_id}` | One signed approve vote (`approval.SignedEscalation`, spec/approval-signature-v1.md §2): `202` vote recorded, quorum not met; on quorum, re-evaluate against current state (§9) and answer with the decision's status. A signature that fails verification is a `403` deny `APPROVAL_SIG_<code>` (or `APPROVAL_SELF_APPROVAL`), audited, the escalation stays pending; same owner again `409 DUPLICATE_VOTE`; signed under a policy bundle that is no longer active `403` deny `APPROVAL_SIG_POLICY_CHANGED`; any vote once resolved `409 ALREADY_RESOLVED` |
@@ -550,9 +551,12 @@ Implemented in CS-124 (`internal/limiter/breaker.go`):
 - **Durability:** no change is acknowledged until it is written to the store (bbolt, `-state-dir`) and fsynced. On `/v1/evaluate` the write joins the evaluation's unit (§11), and the gateway answers only once the unit is durable. Capacity a change frees is applied in memory only after that. Records past retention are compacted out of the store in the next reservation's unit (best effort; `Load` prunes them too). The audit log is never compacted. On restart, state is rebuilt from the records, so restarting does not reset caps. Expiry is derived from the clock and needs no write. bbolt's file lock prevents two processes from sharing one state file. Multi-instance deployments need the Redis store (CS-306).
 - **Windows:** 60 sub-buckets each, counted conservatively. A spend stays counted for up to one sub-bucket (window/60) longer than the window, never shorter.
 - **Lifecycle:**
-  - Reserving the same request ID while it is live is a no-op, and re-using a finished ID is `ErrDuplicateReservation`.
+  - **Keying (CS-122 hotfix).** A reservation is keyed by **(tenant, request ID)**, in memory, in the store key and in every lookup (`Reserve`, `Commit`, `Release`, `Owner`). Request IDs are client-chosen and only have to be non-empty, and the nonce is keyed on (tenant, agent, nonce), so neither dedupes IDs: before this, any request reusing a live ID, from any tenant and with any payload, was answered allow with a token for its own bytes and charged nothing, and its failure-path release could free the first request's reservation while that request's token was still outstanding.
+  - Reserving a (tenant, request ID) that is already held, live or finished, whatever its payload or owner, is `ErrDuplicateRequest` and changes nothing. The engine denies it `DUPLICATE_REQUEST_ID` (audited, no token). There is no idempotent retry: one request ID is one evaluation, and a retry sends a new ID. Another tenant's use of the same ID is its own reservation, charged to its own caps.
+  - **Evaluation binding.** The engine gives each allow path an `Eval` (random, `crypto/rand`), which `Reserve` stores in the record. Its failure-path release (after a failed or timed-out `Reserve`) passes that `Eval`, and `Release` (and `Commit`) with an `Eval` acts only on the reservation that evaluation made. A late release from another evaluation that reused the ID returns `ErrNotThisEvaluation`, changes nothing, and is logged and audited (`release` record with `ignored`). The owner settling over HTTP and the gatekeeper after its own allow pass no `Eval`; they are scoped by tenant (and, over HTTP, agent) instead, and since a key is never reserved twice, the reservation they name is the one their allow made.
+  - **Store layout and migration.** Records live in bucket `limiter_reservations_v2`, keyed `created (8 bytes, big-endian Unix ns) || uvarint(len(tenant)) || tenant || id`, so they still sort by creation (CS-197) and two tenants' records can't collide. `NewBoltStore` migrates `limiter_reservations_v1` (keyed `created || id`, or `id` alone before CS-197) in one transaction on first open: every record is rewritten under its v2 key with its value unchanged, then the v1 bucket is dropped. Committed spend and live reservations keep counting and their IDs stay taken, so an upgrade neither loses spend nor reopens capacity. Records written before owners were stored have tenant `""`: they still count, and no tenant can name them.
   - Commit or release of an unknown ID returns `ErrUnknownReservation`, and of a lapsed one `ErrReservationExpired`. Committing again with the same tx_ref is a no-op; with another, or releasing a committed one, is `ErrAlreadyCommitted`. Releasing a released one is a no-op (nothing written). These errors live in `model` so the gateway maps them (CS-105).
-  - Each record stores its `tenant` and `agent` (`Owner(id)`), so only the requester can settle it over HTTP. Records from before this field have no owner and cannot be settled over HTTP (fail closed).
+  - Each record stores its `tenant` and `agent` (`Owner(tenant, id)`), so only the requester can settle it over HTTP: the gateway looks the ID up under the caller's authenticated tenant, then checks the agent. Records from before this field have no owner and cannot be settled over HTTP (fail closed).
   - **A late commit still records the spend**, so loss bounding counts what actually happened.
   - The engine treats unknown or expired IDs on its own best-effort release as "nothing held".
 - **Keys** quote each component, so requester-chosen tenant or agent IDs can't collide. Agent and tenant scopes are only as strong as authentication (CS-103), while wallet scopes are bound to the signing address.
@@ -708,6 +712,7 @@ Implemented in `internal/audit` (CS-171/172), per `spec/audit-hash-v1.md`.
 | `FAIL_CLOSED_ENGINE` | Panic outside any component | deny |
 | `CAP_EXCEEDED` | Reserve failed | deny |
 | `CIRCUIT_OPEN` | Breaker tripped: the tripping request, then every request for the tenant until an M-of-N reset (§7.3) | deny |
+| `DUPLICATE_REQUEST_ID` | The tenant already used this request ID for a reservation, live or finished, whatever the payload (§7.3a) | deny (no token) |
 | `APPROVAL_REJECTED` | An approver rejected the escalation | deny |
 | `APPROVAL_EXPIRED` | The pending window passed before approval | deny |
 | `APPROVAL_SELF_APPROVAL` | An approver key bound to the requester tried to approve its escalation | deny (stays pending) |
