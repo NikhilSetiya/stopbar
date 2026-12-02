@@ -118,7 +118,7 @@ func openClawWorld(limits ...limiter.Rule) *devstub.World {
 	}
 }
 
-func newPipeline(t *testing.T, w *devstub.World, cfg limiter.Config) *pipeline {
+func newPipeline(t *testing.T, w *devstub.World, cfg limiter.Config, tweak ...func(*engine.Config)) *pipeline {
 	t.Helper()
 	db, err := store.OpenTemp()
 	if err != nil {
@@ -145,14 +145,18 @@ func newPipeline(t *testing.T, w *devstub.World, cfg limiter.Config) *pipeline {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng, err := engine.New(engine.Config{
+	ecfg := engine.Config{
 		Decoders: []engine.Decoder{evm.Decoder{}}, Enrichers: []engine.Enricher{w, lim},
 		Policy: b, Limiter: lim, Audit: lg,
 		Signer:         &decision.Signer{Keys: ring, Iss: "stopbar:test", Aud: "signer:test"},
 		Pending:        &memPending{m: map[string]engine.PendingEscalation{}, log: lg},
 		Approvers:      approvers,
 		ApprovalQuorum: 1, // single-signer flow for these tests; the breaker's own quorum is set via cfg.BreakerQuorum
-	})
+	}
+	for _, f := range tweak {
+		f(&ecfg)
+	}
+	eng, err := engine.New(ecfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +211,7 @@ func TestCircuitBreakerThroughEngine(t *testing.T) {
 	if d.Outcome != model.Allow {
 		t.Fatalf("first transfer: %s %v", d.Outcome, d.Reasons)
 	}
-	if err := p.eng.Commit(bg, "req_0", "0xabc"); err != nil {
+	if err := p.eng.Commit(bg, "test", "req_0", "0xabc"); err != nil {
 		t.Fatal(err)
 	}
 	// An escalation recorded before the trip, to approve after it.
@@ -288,6 +292,13 @@ func TestOpenClawEscalatesAndPerTxCapsSurviveApproval(t *testing.T) {
 				t.Fatalf("approved under fitting caps: %s %v, want allow", d.Outcome, d.Reasons)
 			case c.want != "" && (d.Outcome != model.Deny || len(codes) != 1 || codes[0] != c.want):
 				t.Fatalf("approved over a hard cap: %s %v, want deny %s", d.Outcome, d.Reasons, c.want)
+			}
+			// CS-122: the approved re-run reserves under the pending request's tenant only.
+			if _, held := p.lim.Owner("test", "req_openclaw"); held != (c.want == "") {
+				t.Fatalf("reservation under the request's tenant: %v, want %v", held, c.want == "")
+			}
+			if _, other := p.lim.Owner("other-tenant", "req_openclaw"); other {
+				t.Fatal("the approved re-run reserved under another tenant")
 			}
 		})
 	}

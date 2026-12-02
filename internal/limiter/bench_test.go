@@ -21,7 +21,7 @@ func BenchmarkReserve(b *testing.B) {
 	for b.Loop() {
 		i++
 		c.Advance(time.Millisecond)
-		if err := l.Reserve(bg, fmt.Sprint("r", i), er, time.Minute, nil); err != nil {
+		if err := l.Reserve(bg, rk(fmt.Sprint("r", i)), er, time.Minute, nil); err != nil {
 			b.Fatal(err)
 		}
 	}

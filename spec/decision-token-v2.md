@@ -84,7 +84,7 @@ Exactly these fifteen members, JCS-canonical:
 | `outcome` | string | `allow`, `deny` or `escalate`. Only `allow` authorises signing. |
 | `payload_hash` | string | §2. |
 | `policy_bundle_hash` | string | `sha256:…` of the active bundle (LLD §5.4). |
-| `reservation_id` | string \| null | Limiter reservation to commit after broadcast. |
+| `reservation_id` | string \| null | Limiter reservation to commit after broadcast. It is the `request_id`, and names a reservation only within the token's `tenant`: reservations are keyed by (tenant, request_id), and a tenant's reuse of a request_id is denied `DUPLICATE_REQUEST_ID` with no token, so it names exactly one reservation and one set of bytes (LLD §7.3a). |
 | `iat` | int | Issued at, Unix seconds. |
 | `exp` | int | Expiry, Unix seconds. `0 < exp − iat ≤ 300`, with a default of 60. |
 | `auth_method` | string | §3.3: `api_key`, `mtls` or `none`. |
