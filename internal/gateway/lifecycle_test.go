@@ -62,17 +62,17 @@ type fakeActions struct {
 	identity auth.Identity
 }
 
-func (f *fakeActions) Owner(id string) (string, string, bool) {
-	return "acme", "bot", id == "r1"
+func (f *fakeActions) Owner(tenant, id string) (string, bool) {
+	return "bot", tenant == "acme" && id == "r1"
 }
-func (f *fakeActions) Commit(ctx context.Context, id, txRef string) error {
+func (f *fakeActions) Commit(ctx context.Context, _, id, txRef string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.identity, _ = auth.FromContext(ctx)
 	f.calls = append(f.calls, "commit "+id+" "+txRef)
 	return f.err
 }
-func (f *fakeActions) Release(ctx context.Context, id, reason string) error {
+func (f *fakeActions) Release(ctx context.Context, _, id, reason string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.identity, _ = auth.FromContext(ctx)

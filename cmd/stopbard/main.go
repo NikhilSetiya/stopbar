@@ -292,7 +292,7 @@ type runtime struct {
 	actions  gateway.Actions
 	breaker  gateway.Breaker
 	contacts gateway.Contacts
-	abandon  func(ctx context.Context, requestID string)
+	abandon  func(ctx context.Context, tenant, requestID string)
 	keys     func() []decision.JWK
 	counters func() map[string]uint64
 	audit    *audit.Log

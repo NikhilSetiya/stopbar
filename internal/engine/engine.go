@@ -10,6 +10,7 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -56,28 +57,42 @@ type PolicyResult struct {
 }
 
 // Limiter holds value/velocity capacity (CS-121/122). It derives its own keys
-// and amounts from the enriched request. Reserving the same id twice must not
-// double-count. The engine releases after any failed or timed-out Reserve in
-// case a late reservation lands, and treats ErrUnknownReservation and
-// ErrReservationExpired from that Release as "nothing held".
+// and amounts from the enriched request. A reservation is keyed by (tenant,
+// request ID): request IDs are client-chosen, so one tenant's ID never names
+// another's reservation. Reserving a key that is already held or finished is
+// ErrDuplicateRequest and changes nothing: one request ID is one evaluation.
+// The engine releases after any failed or timed-out Reserve in case a late
+// reservation lands, passing its own Eval so that release can only free a
+// reservation this evaluation made (otherwise ErrNotThisEvaluation, a no-op),
+// and treats ErrUnknownReservation and ErrReservationExpired from it as
+// "nothing held".
 //
 // Each call takes the audit record describing it, and the limiter writes
 // both in one transaction (LLD §11). If the record cannot be written, the
 // state change does not happen and the error wraps ErrAuditUnavailable.
 type Limiter interface {
-	Reserve(ctx context.Context, id string, req model.EnrichedRequest, ttl time.Duration, rec *model.AuditEntry) error
-	Commit(ctx context.Context, id, txRef string, rec *model.AuditEntry) error
+	Reserve(ctx context.Context, ref ReservationRef, req model.EnrichedRequest, ttl time.Duration, rec *model.AuditEntry) error
+	Commit(ctx context.Context, ref ReservationRef, txRef string, rec *model.AuditEntry) error
 	// CommitLive commits only a live reservation: a lapsed one is left
 	// uncommitted (ErrReservationExpired, nothing recorded). Gatekeeper mode
 	// uses it, since its tx has not left stopbard yet.
-	CommitLive(ctx context.Context, id, txRef string, rec *model.AuditEntry) error
-	Release(ctx context.Context, id string, rec *model.AuditEntry) error
+	CommitLive(ctx context.Context, ref ReservationRef, txRef string, rec *model.AuditEntry) error
+	Release(ctx context.Context, ref ReservationRef, rec *model.AuditEntry) error
 	// Void releases a reservation even if committed: only for an evaluation
 	// whose answer never left stopbard (Engine.Abandon, CS-197).
-	Void(ctx context.Context, id string, rec *model.AuditEntry) error
-	// Owner reports the tenant and agent a reservation was made for, so
+	Void(ctx context.Context, ref ReservationRef, rec *model.AuditEntry) error
+	// Owner reports the agent a tenant's reservation was made for, so
 	// commit/release over HTTP (CS-105) can be scoped to the requester.
-	Owner(id string) (tenant, agent string, ok bool)
+	Owner(tenant, id string) (agent string, ok bool)
+}
+
+// ReservationRef names a reservation: the tenant and request ID it is keyed
+// by, and Eval, the evaluation that made it. Reserve records Eval; Commit and
+// Release with a non-empty Eval act only on the reservation that evaluation
+// made. The owner settling over HTTP and the gatekeeper after its own allow
+// pass an empty Eval.
+type ReservationRef struct {
+	Tenant, ID, Eval string
 }
 
 // Breaker reports whether a tenant's circuit breaker is open (CS-124, LLD
@@ -100,6 +115,12 @@ var (
 	ErrUnknownReservation = model.ErrUnknownReservation
 	ErrReservationExpired = model.ErrReservationExpired
 	ErrAlreadyCommitted   = model.ErrAlreadyCommitted
+	// ErrDuplicateRequest: the tenant already used this request ID for a
+	// reservation (live or finished). DUPLICATE_REQUEST_ID, never a token.
+	ErrDuplicateRequest = errors.New("limiter: request ID already used for a reservation")
+	// ErrNotThisEvaluation: a commit or release named a reservation another
+	// evaluation made. Nothing changes.
+	ErrNotThisEvaluation = errors.New("limiter: reservation was made by another evaluation")
 	// ErrAuditUnavailable: the audit record (and the state change it
 	// describes) could not be written.
 	ErrAuditUnavailable = errors.New("audit unavailable")
@@ -131,16 +152,17 @@ const (
 	// CodeStore: the evaluation's state transaction did not become durable
 	// within the gateway's store timeout (CS-197, LLD §12). The gateway answers
 	// it; Abandon resolves an escalation that landed late with it.
-	CodeStore           = "FAIL_CLOSED_STORE"
-	CodeEngine          = "FAIL_CLOSED_ENGINE"
-	CodeCapExceeded     = "CAP_EXCEEDED"
-	CodeCircuitOpen     = "CIRCUIT_OPEN"
-	CodeApprovalExpired = "APPROVAL_EXPIRED"       // the pending window passed before approval
-	CodeApprovalSelf    = "APPROVAL_SELF_APPROVAL" // the requester tried to approve (or reject) their own escalation
-	CodeApprovalReject  = "APPROVAL_REJECTED"      // an approver rejected the escalation
-	DefaultDecisionTTL  = 60 * time.Second
-	DefaultStageTimeout = time.Second
-	DefaultAuditTimeout = 5 * time.Second
+	CodeStore            = "FAIL_CLOSED_STORE"
+	CodeEngine           = "FAIL_CLOSED_ENGINE"
+	CodeCapExceeded      = "CAP_EXCEEDED"
+	CodeCircuitOpen      = "CIRCUIT_OPEN"
+	CodeDuplicateRequest = "DUPLICATE_REQUEST_ID"   // the tenant already used this request ID for a reservation
+	CodeApprovalExpired  = "APPROVAL_EXPIRED"       // the pending window passed before approval
+	CodeApprovalSelf     = "APPROVAL_SELF_APPROVAL" // the requester tried to approve (or reject) their own escalation
+	CodeApprovalReject   = "APPROVAL_REJECTED"      // an approver rejected the escalation
+	DefaultDecisionTTL   = 60 * time.Second
+	DefaultStageTimeout  = time.Second
+	DefaultAuditTimeout  = 5 * time.Second
 	// DefaultPendingTTL is how long an escalation may wait for approval. It is
 	// separate from the request's own freshness TTL (≤5 min, checked at the
 	// gateway): approval ignores the request TTL but enforces this window.
@@ -618,9 +640,11 @@ func (e *Engine) Status(ctx context.Context, id string) (model.EscalationStatus,
 	}, nil
 }
 
-// Owner reports who a reservation was made for (tenant, agent), so the gateway
-// can scope commit and release to the requester (CS-105).
-func (e *Engine) Owner(id string) (tenant, agent string, ok bool) { return e.cfg.Limiter.Owner(id) }
+// Owner reports which agent a tenant's reservation was made for, so the
+// gateway can scope commit and release to the requester (CS-105).
+func (e *Engine) Owner(tenant, id string) (agent string, ok bool) {
+	return e.cfg.Limiter.Owner(tenant, id)
+}
 
 // openPending loads a still-pending escalation for approve or reject. It
 // returns a decision instead when the window passed just now (resolved as
@@ -878,12 +902,15 @@ func (e *Engine) evaluate(ctx context.Context, req model.ActionRequest, now time
 	d.Token = token
 
 	// limiter: reserve + audit the allow, atomically.
+	// Eval tells this evaluation's reservation apart from another one that
+	// reuses (tenant, request ID), so the failure-path release frees only its own.
+	ref := ReservationRef{Tenant: req.Tenant, ID: id, Eval: rand.Text()}
 	rec := &model.AuditEntry{Type: model.AuditDecision, Body: addIdentity(ctx, map[string]any{"decision": d, "context": auditContext(er)})}
 	erReserve := cloneEnriched(er)
 	if err := e.call(ctx, func(ctx context.Context) error {
-		return e.cfg.Limiter.Reserve(ctx, id, erReserve, e.cfg.DecisionTTL, rec)
+		return e.cfg.Limiter.Reserve(ctx, ref, erReserve, e.cfg.DecisionTTL, rec)
 	}); err != nil {
-		e.release(ctx, id, "reserve failed or timed out") // a timed-out Reserve may still land
+		e.release(ctx, ref, "reserve failed or timed out") // a timed-out Reserve may still land
 		if errors.Is(err, ErrAuditUnavailable) {
 			e.unaudited(req.ID, err)
 			out := e.denyWith(d, failed(CodeAudit, err))
@@ -991,21 +1018,32 @@ func limiterFailure(err error) *stageError {
 		return failed(CodeCapExceeded, err)
 	case errors.Is(err, ErrCircuitOpen):
 		return failed(CodeCircuitOpen, err)
+	case errors.Is(err, ErrDuplicateRequest):
+		return failed(CodeDuplicateRequest, err)
 	default:
 		return failed(CodeLimiter, err)
 	}
 }
 
 // release is best-effort: an unreleased reservation still expires with the
-// decision TTL.
-func (e *Engine) release(ctx context.Context, id, reason string) {
-	rec := &model.AuditEntry{Type: model.AuditRelease, Body: map[string]any{"request_id": id, "reason": reason}}
-	err := e.record(ctx, func(ctx context.Context) error { return e.cfg.Limiter.Release(ctx, id, rec) })
-	if errors.Is(err, ErrUnknownReservation) || errors.Is(err, ErrReservationExpired) {
+// decision TTL. It frees only what this evaluation (ref.Eval) reserved: a
+// reservation another evaluation holds under the same ID is left alone, and
+// that refusal is logged and audited.
+func (e *Engine) release(ctx context.Context, ref ReservationRef, reason string) {
+	body := map[string]any{"request_id": ref.ID, "tenant": ref.Tenant, "reason": reason}
+	rec := &model.AuditEntry{Type: model.AuditRelease, Body: body}
+	err := e.record(ctx, func(ctx context.Context) error { return e.cfg.Limiter.Release(ctx, ref, rec) })
+	switch {
+	case errors.Is(err, ErrUnknownReservation) || errors.Is(err, ErrReservationExpired):
 		return // nothing was held
-	}
-	if err != nil {
-		e.cfg.Logger.Warn("release after failed allow path", "request_id", id, "err", err)
+	case errors.Is(err, ErrNotThisEvaluation):
+		e.cfg.Logger.Warn("release skipped: the reservation belongs to another evaluation", "request_id", ref.ID, "tenant", ref.Tenant)
+		body["ignored"] = "the reservation belongs to another evaluation; nothing released"
+		if err := e.record(ctx, func(ctx context.Context) error { return e.cfg.Audit.Append(ctx, model.AuditRelease, body) }); err != nil {
+			e.unaudited(ref.ID, err)
+		}
+	case err != nil:
+		e.cfg.Logger.Warn("release after failed allow path", "request_id", ref.ID, "err", err)
 	}
 }
 
@@ -1033,6 +1071,8 @@ func publicMessage(se *stageError) string {
 		return "value or velocity cap exceeded"
 	case CodeCircuitOpen:
 		return "circuit breaker open"
+	case CodeDuplicateRequest:
+		return "this request ID was already used; send a new one"
 	case CodeApprovalExpired:
 		return "the approval window has expired"
 	case CodeApprovalSelf:
@@ -1051,9 +1091,10 @@ func publicMessage(se *stageError) string {
 
 // Commit records that the allowed action was broadcast (or, in gatekeeper
 // mode, signed). The commit and its audit record are one transaction.
-func (e *Engine) Commit(ctx context.Context, requestID, txRef string) error {
-	rec := &model.AuditEntry{Type: model.AuditCommit, Body: addIdentity(ctx, map[string]any{"request_id": requestID, "tx_ref": txRef})}
-	if err := e.record(ctx, func(ctx context.Context) error { return e.cfg.Limiter.Commit(ctx, requestID, txRef, rec) }); err != nil {
+func (e *Engine) Commit(ctx context.Context, tenant, requestID, txRef string) error {
+	rec := &model.AuditEntry{Type: model.AuditCommit, Body: addIdentity(ctx, map[string]any{"request_id": requestID, "tenant": tenant, "tx_ref": txRef})}
+	ref := ReservationRef{Tenant: tenant, ID: requestID}
+	if err := e.record(ctx, func(ctx context.Context) error { return e.cfg.Limiter.Commit(ctx, ref, txRef, rec) }); err != nil {
 		if errors.Is(err, ErrAuditUnavailable) {
 			return failed(CodeAudit, err)
 		}
@@ -1071,11 +1112,12 @@ func (e *Engine) Commit(ctx context.Context, requestID, txRef string) error {
 // can act on a request whose requester was told no. Each step is a durable
 // write of its own; if the store is still down it fails, and what remains is
 // conservative (capacity held, counted as spent) and is logged.
-func (e *Engine) Abandon(ctx context.Context, requestID string) {
+func (e *Engine) Abandon(ctx context.Context, tenant, requestID string) {
 	ctx = context.WithoutCancel(ctx)
-	rec := &model.AuditEntry{Type: model.AuditRelease, Body: map[string]any{"request_id": requestID, "event": "void",
+	rec := &model.AuditEntry{Type: model.AuditRelease, Body: map[string]any{"request_id": requestID, "tenant": tenant, "event": "void",
 		"reason": "state landed after the gateway answered " + CodeStore + "; nothing left stopbard"}}
-	if err := e.record(ctx, func(ctx context.Context) error { return e.cfg.Limiter.Void(ctx, requestID, rec) }); err != nil {
+	ref := ReservationRef{Tenant: tenant, ID: requestID}
+	if err := e.record(ctx, func(ctx context.Context) error { return e.cfg.Limiter.Void(ctx, ref, rec) }); err != nil {
 		e.cfg.Logger.Error("abandon: could not void the reservation; it stays counted until it lapses or past its window",
 			"severity", "high", "request_id", requestID, "err", err)
 	}
@@ -1085,7 +1127,7 @@ func (e *Engine) Abandon(ctx context.Context, requestID string) {
 	e.escMu.Lock()
 	defer e.escMu.Unlock()
 	pe, ok, err := e.cfg.Pending.Get(ctx, requestID)
-	if err != nil || !ok || (pe.State != "" && pe.State != model.EscalationPending) {
+	if err != nil || !ok || pe.Request.Tenant != tenant || (pe.State != "" && pe.State != model.EscalationPending) {
 		if err != nil {
 			e.cfg.Logger.Error("abandon: could not read the escalation", "severity", "high", "request_id", requestID, "err", err)
 		}
@@ -1101,9 +1143,10 @@ func (e *Engine) Abandon(ctx context.Context, requestID string) {
 // CommitLive commits an allowed action only if its reservation is still
 // live (gatekeeper mode, CS-197): a lapsed reservation is not committed late,
 // nothing is recorded, and the caller must discard its signed tx.
-func (e *Engine) CommitLive(ctx context.Context, requestID, txRef string) error {
-	rec := &model.AuditEntry{Type: model.AuditCommit, Body: addIdentity(ctx, map[string]any{"request_id": requestID, "tx_ref": txRef})}
-	if err := e.record(ctx, func(ctx context.Context) error { return e.cfg.Limiter.CommitLive(ctx, requestID, txRef, rec) }); err != nil {
+func (e *Engine) CommitLive(ctx context.Context, tenant, requestID, txRef string) error {
+	rec := &model.AuditEntry{Type: model.AuditCommit, Body: addIdentity(ctx, map[string]any{"request_id": requestID, "tenant": tenant, "tx_ref": txRef})}
+	ref := ReservationRef{Tenant: tenant, ID: requestID}
+	if err := e.record(ctx, func(ctx context.Context) error { return e.cfg.Limiter.CommitLive(ctx, ref, txRef, rec) }); err != nil {
 		if errors.Is(err, ErrAuditUnavailable) {
 			return failed(CodeAudit, err)
 		}
@@ -1114,9 +1157,10 @@ func (e *Engine) CommitLive(ctx context.Context, requestID, txRef string) error 
 
 // Release abandons an allowed action and frees its reservation. The reason
 // (e.g. "client", or why a signer adapter refused) is audited with it.
-func (e *Engine) Release(ctx context.Context, requestID, reason string) error {
-	rec := &model.AuditEntry{Type: model.AuditRelease, Body: addIdentity(ctx, map[string]any{"request_id": requestID, "reason": reason})}
-	if err := e.record(ctx, func(ctx context.Context) error { return e.cfg.Limiter.Release(ctx, requestID, rec) }); err != nil {
+func (e *Engine) Release(ctx context.Context, tenant, requestID, reason string) error {
+	rec := &model.AuditEntry{Type: model.AuditRelease, Body: addIdentity(ctx, map[string]any{"request_id": requestID, "tenant": tenant, "reason": reason})}
+	ref := ReservationRef{Tenant: tenant, ID: requestID}
+	if err := e.record(ctx, func(ctx context.Context) error { return e.cfg.Limiter.Release(ctx, ref, rec) }); err != nil {
 		if errors.Is(err, ErrAuditUnavailable) {
 			return failed(CodeAudit, err)
 		}

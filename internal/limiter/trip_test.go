@@ -31,7 +31,7 @@ func TestTripDoesNotHoldTheLimiterAcrossItsWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
-	go func() { done <- l.Reserve(bg, "big", req(walletA, dest, "50", "1", true), time.Minute, nil) }()
+	go func() { done <- l.Reserve(bg, rk("big"), req(walletA, dest, "50", "1", true), time.Minute, nil) }()
 	<-st.entered
 	open := make(chan bool, 1)
 	go func() { o, _ := l.CircuitOpen(bg, "acme"); open <- o }()

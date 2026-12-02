@@ -22,18 +22,18 @@ func TestCommitLiveNeverCommitsALapsedReservation(t *testing.T) {
 	l := newLimiter(t, c, Rule{Scope: ScopeWallet, Window: "1h", MaxUSD: "100"})
 	probe := req(walletA, dest, "", "", true)
 	for _, id := range []string{"gk", "adv"} {
-		if err := l.Reserve(bg, id, req(walletA, dest, "10", "1", true), time.Minute, nil); err != nil {
+		if err := l.Reserve(bg, rk(id), req(walletA, dest, "10", "1", true), time.Minute, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
 	c.Advance(2 * time.Minute) // both lapse
-	if err := l.CommitLive(bg, "gk", "0xgk", nil); !errors.Is(err, ErrLapsedNotCommitted) || !errors.Is(err, ErrReservationExpired) {
+	if err := l.CommitLive(bg, rk("gk"), "0xgk", nil); !errors.Is(err, ErrLapsedNotCommitted) || !errors.Is(err, ErrReservationExpired) {
 		t.Fatalf("CommitLive of a lapsed reservation: %v", err)
 	}
 	if got := usd(t, l, probe, ScopeWallet); got != "0" {
 		t.Fatalf("usage %s after a refused CommitLive, want 0", got)
 	}
-	if err := l.Commit(bg, "adv", "0xadv", nil); !errors.Is(err, ErrReservationExpired) {
+	if err := l.Commit(bg, rk("adv"), "0xadv", nil); !errors.Is(err, ErrReservationExpired) {
 		t.Fatalf("late Commit: %v", err)
 	}
 	if got := usd(t, l, probe, ScopeWallet); got != "10" {
@@ -76,10 +76,10 @@ func TestGatekeeperSequenceNeverCommitsLateUnderASlowStore(t *testing.T) {
 
 	u := db.NewUnit()
 	ctx := store.WithUnit(bg, u)
-	if err := l.Reserve(ctx, "gk", req(walletA, dest, "60", "1", true), time.Minute, &model.AuditEntry{Type: model.AuditDecision, Body: map[string]any{"request_id": "gk"}}); err != nil {
+	if err := l.Reserve(ctx, rk("gk"), req(walletA, dest, "60", "1", true), time.Minute, &model.AuditEntry{Type: model.AuditDecision, Body: map[string]any{"request_id": "gk"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.CommitLive(ctx, "gk", "0xgk", &model.AuditEntry{Type: model.AuditCommit, Body: map[string]any{"request_id": "gk"}}); err != nil {
+	if err := l.CommitLive(ctx, rk("gk"), "0xgk", &model.AuditEntry{Type: model.AuditCommit, Body: map[string]any{"request_id": "gk"}}); err != nil {
 		t.Fatalf("CommitLive straight after Reserve: %v", err)
 	}
 	done := make(chan error, 1)

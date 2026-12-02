@@ -25,8 +25,8 @@ func TestAbandonUndoesALateLanding(t *testing.T) {
 	p.m["esc"] = PendingEscalation{Request: model.ActionRequest{ID: "esc", Tenant: "test"}, State: model.EscalationPending}
 	p.m["done"] = PendingEscalation{Request: model.ActionRequest{ID: "done", Tenant: "test"}, State: model.EscalationAllowed}
 
-	e.Abandon(context.Background(), "esc")
-	e.Abandon(context.Background(), "done")
+	e.Abandon(context.Background(), "test", "esc")
+	e.Abandon(context.Background(), "test", "done")
 
 	if len(r.limiter.voided) != 2 {
 		t.Fatalf("voided %v, want both ids voided", r.limiter.voided)

@@ -100,9 +100,9 @@ type Approver interface {
 // settle it. Commit and Release return model.ErrUnknownReservation,
 // ErrReservationExpired or ErrAlreadyCommitted for an id with nothing to act on.
 type Actions interface {
-	Owner(id string) (tenant, agent string, ok bool)
-	Commit(ctx context.Context, id, txRef string) error
-	Release(ctx context.Context, id, reason string) error
+	Owner(tenant, id string) (agent string, ok bool)
+	Commit(ctx context.Context, tenant, id, txRef string) error
+	Release(ctx context.Context, tenant, id, reason string) error
 }
 
 // Breaker is the tenant circuit breaker as the gateway sees it (CS-124, the
@@ -305,7 +305,7 @@ type Config struct {
 	StoreTimeout time.Duration
 	// Abandon undoes what a timed-out unit left if it still landed
 	// (engine.Engine.Abandon). nil: nothing to undo (no engine).
-	Abandon func(ctx context.Context, requestID string)
+	Abandon func(ctx context.Context, tenant, requestID string)
 }
 
 // DefaultStoreTimeout is the store wait when Config.StoreTimeout is 0. It
@@ -324,7 +324,7 @@ type Gateway struct {
 	nonces   NonceStore
 	state    *store.DB
 	storeTO  time.Duration
-	abandon  func(context.Context, string)
+	abandon  func(context.Context, string, string)
 	keys     func() []decision.JWK
 	extra    func() map[string]uint64
 	clock    func() time.Time
@@ -512,7 +512,7 @@ func (g *Gateway) evaluate(w http.ResponseWriter, r *http.Request) error {
 			g.metrics.storeTimeout()
 			g.log.Error("state not durable within the store timeout; answering "+CodeStore, "severity", "high",
 				"request_id", req.ID, "outcome_withheld", d.Outcome, "timeout", g.storeTO.String())
-			go g.settleAbandoned(req.ID, done)
+			go g.settleAbandoned(req.Tenant, req.ID, done)
 			d = storeTimeoutDeny(d, g.storeTO)
 		}
 	}
@@ -522,7 +522,7 @@ func (g *Gateway) evaluate(w http.ResponseWriter, r *http.Request) error {
 
 // settleAbandoned waits for an abandoned unit and, if it landed anyway,
 // undoes what it left.
-func (g *Gateway) settleAbandoned(requestID string, done <-chan error) {
+func (g *Gateway) settleAbandoned(tenant, requestID string, done <-chan error) {
 	err := <-done
 	if err != nil {
 		g.log.Info("abandoned evaluation did not land; nothing recorded", "request_id", requestID, "err", err)
@@ -530,7 +530,7 @@ func (g *Gateway) settleAbandoned(requestID string, done <-chan error) {
 	}
 	g.log.Warn("abandoned evaluation landed after its deadline; voiding what it left", "request_id", requestID)
 	if g.abandon != nil {
-		g.abandon(context.Background(), requestID)
+		g.abandon(context.Background(), tenant, requestID)
 	}
 }
 
@@ -776,17 +776,17 @@ func (g *Gateway) settle(w http.ResponseWriter, r *http.Request, commit bool) er
 	if aerr != nil {
 		return withID(aerr, id)
 	}
-	tenant, agent, ok := g.actions.Owner(id)
-	if !ok || tenant != identity.Tenant || agent != identity.AgentID {
+	agent, ok := g.actions.Owner(identity.Tenant, id)
+	if !ok || agent != identity.AgentID {
 		if ok {
-			g.auditReject(r.Context(), identity, model.ActionRequest{ID: id, Tenant: tenant, Actor: model.Actor{AgentID: agent}}, "not the requester of this reservation")
+			g.auditReject(r.Context(), identity, model.ActionRequest{ID: id, Tenant: identity.Tenant, Actor: model.Actor{AgentID: agent}}, "not the requester of this reservation")
 		}
 		return withID(fail(CodeNotFound, "no reservation for that id"), id)
 	}
 	ctx := auth.WithIdentity(r.Context(), identity) // the settler is in the audit record
 	out := map[string]any{"request_id": id}
 	if commit {
-		err = g.actions.Commit(ctx, id, body.TxRef)
+		err = g.actions.Commit(ctx, identity.Tenant, id, body.TxRef)
 		out["state"], out["tx_ref"] = "committed", body.TxRef
 		if errors.Is(err, model.ErrReservationExpired) {
 			err, out["late"] = nil, true // a late commit still records the spend (LLD §7.3a)
@@ -796,7 +796,7 @@ func (g *Gateway) settle(w http.ResponseWriter, r *http.Request, commit bool) er
 		if reason == "" {
 			reason = "client"
 		}
-		err = g.actions.Release(ctx, id, reason)
+		err = g.actions.Release(ctx, identity.Tenant, id, reason)
 		out["state"] = "released"
 	}
 	switch {

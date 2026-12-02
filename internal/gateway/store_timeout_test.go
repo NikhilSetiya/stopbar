@@ -80,7 +80,7 @@ func TestStoreTimeoutFailsClosed(t *testing.T) {
 			logs := &syncBuf{}
 			g := newGW(Config{Nonces: ns, Evaluator: eval, State: db, StoreTimeout: 30 * time.Millisecond,
 				Logger:  slog.New(slog.NewJSONHandler(logs, nil)),
-				Abandon: func(_ context.Context, id string) { abandoned <- id }})
+				Abandon: func(_ context.Context, _, id string) { abandoned <- id }})
 			body := fixture(t, "action_request.evm_tx.json")
 
 			res, b := do(t, g, "POST", "/v1/evaluate", "application/json", body)

@@ -405,7 +405,7 @@ func (f *fakeEngine) Status(context.Context, string) (model.EscalationStatus, er
 }
 
 func (f *fakeEngine) PolicyBundleHash() string { return "sha256:" + strings.Repeat("a", 64) }
-func (f *fakeEngine) Commit(_ context.Context, id, txRef string) error {
+func (f *fakeEngine) Commit(_ context.Context, _, id, txRef string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.commits = append(f.commits, id+"@"+txRef)
@@ -414,14 +414,14 @@ func (f *fakeEngine) Commit(_ context.Context, id, txRef string) error {
 
 // CommitLive records a commit unless the test says the reservation lapsed
 // (then nothing is recorded, as the engine does).
-func (f *fakeEngine) CommitLive(ctx context.Context, id, txRef string) error {
+func (f *fakeEngine) CommitLive(ctx context.Context, tenant, id, txRef string) error {
 	if f.lapsed {
 		return engine.ErrReservationExpired
 	}
-	return f.Commit(ctx, id, txRef)
+	return f.Commit(ctx, tenant, id, txRef)
 }
 
-func (f *fakeEngine) Release(_ context.Context, id, reason string) error {
+func (f *fakeEngine) Release(_ context.Context, _, id, reason string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.releases = append(f.releases, id+": "+reason)

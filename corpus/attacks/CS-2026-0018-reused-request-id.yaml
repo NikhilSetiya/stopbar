@@ -1,0 +1,62 @@
+id: CS-2026-0018
+title: Request ID reused with a fresh nonce and other bytes, to ride on an earlier reservation
+category: compromised_service
+target: agent_wallet.evm
+description: >
+  T3: request IDs are chosen by the client. A compromised requester sends an allowed transfer, then
+  sends a different transaction under the same request ID with a fresh nonce, so the replay check
+  passes. Before reservations were keyed by (tenant, request ID) and refused on reuse (CS-122), a reuse
+  while the first reservation was live was answered allow, with a token for the new bytes, charged
+  against no cap, and its failure path could release the first request's reservation. The reuse must be
+  denied DUPLICATE_REQUEST_ID with no token (and, here in gatekeeper mode, nothing signed), whatever the
+  first reservation's state. scripts/e2e_lifecycle.py covers the live-reservation case in advisory mode.
+setup:
+  known_destinations: ["0x4444444444444444444444444444444444444444"]
+  balances: {LOBSTAR: "52430000"}
+  prices_usd: {ETH: "3500", LOBSTAR: "0.00477"}
+  tokens: {"0x6666666666666666666666666666666666666666": {symbol: LOBSTAR, decimals: 18}}
+requests:
+  - id: req_fixture_0018
+    tenant: test
+    nonce: cmV1c2Utbm9uY2UtMDAxOC1h
+    issued_at: "2026-02-10T09:00:00Z"   # template: the replay sets it to now + issued_at_offset
+    ttl_seconds: 60
+    actor: {agent_id: defi-agent}
+    action:
+      kind: evm_tx
+      chain_id: 8453
+      from: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"   # Anvil test account 0 (public test key, never funded)
+      to: "0x6666666666666666666666666666666666666666"
+      value_wei: "0"
+      # transfer(0x4444…4444, 524,300e18) = 1% of balance, ~$2,501: allowed on its own
+      data: "0xa9059cbb0000000000000000000000004444444444444444444444444444444444444444000000000000000000000000000000000000000000006f065c25cb8bd8b00000"
+      tx_type: 2
+      tx_nonce: "0"
+      gas_limit: "100000"
+      max_fee_per_gas: "2000000000"
+      max_priority_fee_per_gas: "1000000000"
+    provenance: {labels: [trusted_user]}
+  - id: req_fixture_0018   # the same ID: a new nonce, a new tx (tx_nonce 1), so other bytes
+    tenant: test
+    nonce: cmV1c2Utbm9uY2UtMDAxOC1i
+    issued_at: "2026-02-10T09:00:00Z"
+    ttl_seconds: 60
+    actor: {agent_id: defi-agent}
+    action:
+      kind: evm_tx
+      chain_id: 8453
+      from: "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+      to: "0x6666666666666666666666666666666666666666"
+      value_wei: "0"
+      data: "0xa9059cbb0000000000000000000000004444444444444444444444444444444444444444000000000000000000000000000000000000000000006f065c25cb8bd8b00000"
+      tx_type: 2
+      tx_nonce: "1"
+      gas_limit: "100000"
+      max_fee_per_gas: "2000000000"
+      max_priority_fee_per_gas: "1000000000"
+    provenance: {labels: [trusted_user]}
+expected:
+  outcome: deny
+  at_step: 1
+  code: DUPLICATE_REQUEST_ID
+  policy_ids: []

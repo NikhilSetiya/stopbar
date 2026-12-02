@@ -78,11 +78,11 @@ func TestMaxFeeCountsTowardUSDCaps(t *testing.T) {
 	drain := req(walletA, dest, "0", "0", true) // zero value...
 	big := "0.000001"
 	drain.MaxFeeUSD = &big // ...but any fee at all is over the cap
-	wantErr(t, l.Reserve(bg, "r2", drain, time.Minute, nil), engine.ErrCapExceeded)
+	wantErr(t, l.Reserve(bg, rk("r2"), drain, time.Minute, nil), engine.ErrCapExceeded)
 
 	unpricedFee := req(walletA, dest, "1", "1", true)
 	unpricedFee.MaxFeeUSD = nil // value known, fee price unknown
-	wantErr(t, l.Reserve(bg, "r3", unpricedFee, time.Minute, nil), ErrUnpriced)
+	wantErr(t, l.Reserve(bg, rk("r3"), unpricedFee, time.Minute, nil), ErrUnpriced)
 }
 
 func usd(t testing.TB, l *Limiter, er model.EnrichedRequest, s Scope) string {
@@ -91,9 +91,12 @@ func usd(t testing.TB, l *Limiter, er model.EnrichedRequest, s Scope) string {
 	return microToDecimal(v)
 }
 
+// rk names tenant "acme"'s reservation id, as the owner (no Eval).
+func rk(id string) engine.ReservationRef { return engine.ReservationRef{Tenant: "acme", ID: id} }
+
 func mustReserve(t testing.TB, l *Limiter, id string, er model.EnrichedRequest) {
 	t.Helper()
-	if err := l.Reserve(bg, id, er, time.Minute, nil); err != nil {
+	if err := l.Reserve(bg, engine.ReservationRef{Tenant: er.Request.Tenant, ID: id}, er, time.Minute, nil); err != nil {
 		t.Fatalf("reserve %s: %v", id, err)
 	}
 }
@@ -116,11 +119,11 @@ func TestCapBoundaryExact(t *testing.T) {
 	if got := usd(t, l, req(walletA, dest, "", "", true), ScopeWallet); got != "100" {
 		t.Fatalf("usage %s", got)
 	}
-	wantErr(t, l.Reserve(bg, "r3", req(walletA, dest, "0.000001", "1", true), time.Minute, nil), engine.ErrCapExceeded)
-	if err := l.Release(bg, "r2", nil); err != nil {
+	wantErr(t, l.Reserve(bg, rk("r3"), req(walletA, dest, "0.000001", "1", true), time.Minute, nil), engine.ErrCapExceeded)
+	if err := l.Release(bg, rk("r2"), nil); err != nil {
 		t.Fatal(err)
 	}
-	wantErr(t, l.Reserve(bg, "r4", req(walletA, dest, "40.000001", "1", true), time.Minute, nil), engine.ErrCapExceeded)
+	wantErr(t, l.Reserve(bg, rk("r4"), req(walletA, dest, "40.000001", "1", true), time.Minute, nil), engine.ErrCapExceeded)
 	mustReserve(t, l, "r5", req(walletA, dest, "40", "1", true))
 }
 
@@ -133,9 +136,9 @@ func TestAllOrNothingAcrossKeys(t *testing.T) {
 	mustReserve(t, l, "b1", req(walletB, dest, "50", "1", true))
 
 	// Wallet A would exceed its own cap; tenant has room. Nothing may move.
-	wantErr(t, l.Reserve(bg, "a2", req(walletA, dest, "20", "1", true), time.Minute, nil), engine.ErrCapExceeded)
+	wantErr(t, l.Reserve(bg, rk("a2"), req(walletA, dest, "20", "1", true), time.Minute, nil), engine.ErrCapExceeded)
 	// Wallet B has room; tenant would exceed. Wallet B must not move.
-	wantErr(t, l.Reserve(bg, "b2", req(walletB, dest, "20", "1", true), time.Minute, nil), engine.ErrCapExceeded)
+	wantErr(t, l.Reserve(bg, rk("b2"), req(walletB, dest, "20", "1", true), time.Minute, nil), engine.ErrCapExceeded)
 
 	a, b := req(walletA, dest, "", "", true), req(walletB, dest, "", "", true)
 	for _, c := range []struct {
@@ -149,43 +152,95 @@ func TestAllOrNothingAcrossKeys(t *testing.T) {
 	}
 }
 
-func TestReserveIsIdempotentByRequestID(t *testing.T) {
+// CS-122 hotfix: reservations are keyed by (tenant, request ID). Reusing a
+// tenant's ID, live or finished and whatever the payload, is refused and
+// changes nothing; another tenant's same ID is its own reservation.
+func TestReservationsKeyedByTenantAndRequestID(t *testing.T) {
 	l := newLimiter(t, newClock(), Rule{Scope: ScopeWallet, Window: "1h", MaxUSD: "100"})
 	er := req(walletA, dest, "70", "1", true)
 	mustReserve(t, l, "r1", er)
-	mustReserve(t, l, "r1", er) // retry of the same request
+	wantErr(t, l.Reserve(bg, rk("r1"), er, time.Minute, nil), ErrDuplicateReservation)                                 // identical retry
+	wantErr(t, l.Reserve(bg, rk("r1"), req(walletA, dest, "1", "1", true), time.Minute, nil), ErrDuplicateReservation) // other bytes
 	if got := usd(t, l, er, ScopeWallet); got != "70" {
-		t.Fatalf("double counted: %s", got)
+		t.Fatalf("a refused reuse changed usage: %s", got)
 	}
-	if err := l.Release(bg, "r1", nil); err != nil {
+
+	other := req(walletA, dest, "70", "1", true)
+	other.Request.Tenant = "other"
+	ro := engine.ReservationRef{Tenant: "other", ID: "r1"}
+	if err := l.Reserve(bg, ro, other, time.Minute, nil); err != nil {
+		t.Fatalf("another tenant's r1: %v", err)
+	}
+	if err := l.Reserve(bg, rk("r9"), other, time.Minute, nil); err == nil {
+		t.Fatal("a ref naming another tenant than its request was accepted")
+	}
+	if a, ok := l.Owner("acme", "r1"); !ok || a != er.Request.Actor.AgentID {
+		t.Fatalf("Owner(acme, r1) = %q %v", a, ok)
+	}
+	if _, ok := l.Owner("nobody", "r1"); ok {
+		t.Fatal("Owner found a reservation for a tenant that has none")
+	}
+	if err := l.Release(bg, ro, nil); err != nil {
 		t.Fatal(err)
 	}
-	wantErr(t, l.Reserve(bg, "r1", er, time.Minute, nil), ErrDuplicateReservation)
+	if got := usd(t, l, er, ScopeWallet); got != "70" {
+		t.Fatalf("releasing other's r1 freed acme's: %s", got)
+	}
+	if err := l.Commit(bg, rk("r1"), "0x1", nil); err != nil {
+		t.Fatalf("acme's commit: %v", err)
+	}
+	wantErr(t, l.Reserve(bg, rk("r1"), er, time.Minute, nil), ErrDuplicateReservation) // finished
+}
+
+// CS-122 hotfix: a commit or release carrying an evaluation's Eval acts only
+// on the reservation that evaluation made. A late release from another
+// evaluation that reused the ID changes nothing.
+func TestReleaseFromAnotherEvaluationIsANoOp(t *testing.T) {
+	l := newLimiter(t, newClock(), Rule{Scope: ScopeWallet, Window: "1h", MaxUSD: "100"})
+	er := req(walletA, dest, "70", "1", true)
+	a := engine.ReservationRef{Tenant: "acme", ID: "r1", Eval: "eval-a"}
+	b := engine.ReservationRef{Tenant: "acme", ID: "r1", Eval: "eval-b"}
+	if err := l.Reserve(bg, a, er, time.Minute, nil); err != nil {
+		t.Fatal(err)
+	}
+	wantErr(t, l.Reserve(bg, b, er, time.Minute, nil), ErrDuplicateReservation)
+	wantErr(t, l.Release(bg, b, nil), ErrNotThisEvaluation)
+	wantErr(t, l.Commit(bg, b, "0x1", nil), ErrNotThisEvaluation)
+	if got := usd(t, l, er, ScopeWallet); got != "70" {
+		t.Fatalf("B's release freed A's reservation: usage %s", got)
+	}
+	wantErr(t, l.Reserve(bg, rk("r2"), req(walletA, dest, "70", "1", true), time.Minute, nil), engine.ErrCapExceeded)
+	if err := l.Release(bg, a, nil); err != nil {
+		t.Fatalf("A's own release: %v", err)
+	}
+	if got := usd(t, l, er, ScopeWallet); got != "0" {
+		t.Fatalf("A's release: usage %s", got)
+	}
 }
 
 func TestTypedErrorsOnCommitAndRelease(t *testing.T) {
 	l := newLimiter(t, newClock(), Rule{Scope: ScopeWallet, Window: "1h", MaxUSD: "100"})
-	wantErr(t, l.Commit(bg, "nope", "0x1", nil), ErrUnknownReservation)
-	wantErr(t, l.Release(bg, "nope", nil), ErrUnknownReservation)
+	wantErr(t, l.Commit(bg, rk("nope"), "0x1", nil), ErrUnknownReservation)
+	wantErr(t, l.Release(bg, rk("nope"), nil), ErrUnknownReservation)
 
 	mustReserve(t, l, "r1", req(walletA, dest, "10", "1", true))
-	if err := l.Release(bg, "r1", nil); err != nil {
+	if err := l.Release(bg, rk("r1"), nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Release(bg, "r1", nil); err != nil {
+	if err := l.Release(bg, rk("r1"), nil); err != nil {
 		t.Fatalf("second release must be an idempotent no-op: %v", err)
 	}
-	wantErr(t, l.Commit(bg, "r1", "0x1", nil), ErrUnknownReservation)
+	wantErr(t, l.Commit(bg, rk("r1"), "0x1", nil), ErrUnknownReservation)
 
 	mustReserve(t, l, "r2", req(walletA, dest, "10", "1", true))
-	if err := l.Commit(bg, "r2", "0xabc", nil); err != nil {
+	if err := l.Commit(bg, rk("r2"), "0xabc", nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Commit(bg, "r2", "0xabc", nil); err != nil {
+	if err := l.Commit(bg, rk("r2"), "0xabc", nil); err != nil {
 		t.Fatalf("repeat commit with the same tx: %v", err)
 	}
-	wantErr(t, l.Commit(bg, "r2", "0xother", nil), ErrAlreadyCommitted)
-	wantErr(t, l.Release(bg, "r2", nil), ErrAlreadyCommitted)
+	wantErr(t, l.Commit(bg, rk("r2"), "0xother", nil), ErrAlreadyCommitted)
+	wantErr(t, l.Release(bg, rk("r2"), nil), ErrAlreadyCommitted)
 }
 
 // A reservation counts until exactly its expiry, then frees its capacity.
@@ -194,10 +249,10 @@ func TestExpiryReleasesAtTheEdge(t *testing.T) {
 	l := newLimiter(t, c, Rule{Scope: ScopeWallet, Window: "1h", MaxUSD: "100"})
 	mustReserve(t, l, "r1", req(walletA, dest, "100", "1", true)) // ttl 1m
 	c.Advance(time.Minute - time.Nanosecond)
-	wantErr(t, l.Reserve(bg, "r2", req(walletA, dest, "0.000001", "1", true), time.Minute, nil), engine.ErrCapExceeded)
+	wantErr(t, l.Reserve(bg, rk("r2"), req(walletA, dest, "0.000001", "1", true), time.Minute, nil), engine.ErrCapExceeded)
 	c.Advance(time.Nanosecond)
 	mustReserve(t, l, "r3", req(walletA, dest, "100", "1", true))
-	wantErr(t, l.Release(bg, "r1", nil), ErrReservationExpired)
+	wantErr(t, l.Release(bg, rk("r1"), nil), ErrReservationExpired)
 }
 
 // A late commit still records the spend: loss bounding counts what happened.
@@ -209,7 +264,7 @@ func TestLateCommitRecordsSpend(t *testing.T) {
 	if got := usd(t, l, req(walletA, dest, "", "", true), ScopeWallet); got != "0" {
 		t.Fatalf("lapsed reservation still counted: %s", got)
 	}
-	wantErr(t, l.Commit(bg, "r1", "0xlate", nil), ErrReservationExpired)
+	wantErr(t, l.Commit(bg, rk("r1"), "0xlate", nil), ErrReservationExpired)
 	if got := usd(t, l, req(walletA, dest, "", "", true), ScopeWallet); got != "80" {
 		t.Fatalf("late commit not counted: %s", got)
 	}
@@ -220,14 +275,14 @@ func TestWindowRollover(t *testing.T) {
 	c := newClock()
 	l := newLimiter(t, c, Rule{Scope: ScopeWallet, Window: "1h", MaxUSD: "100"}, Rule{Scope: ScopeWallet, Window: "24h", MaxUSD: "250"})
 	mustReserve(t, l, "r1", req(walletA, dest, "100", "1", true))
-	if err := l.Commit(bg, "r1", "0x1", nil); err != nil {
+	if err := l.Commit(bg, rk("r1"), "0x1", nil); err != nil {
 		t.Fatal(err)
 	}
 	c.Advance(time.Hour + time.Minute - time.Nanosecond)
-	wantErr(t, l.Reserve(bg, "r2", req(walletA, dest, "0.000001", "1", true), time.Minute, nil), engine.ErrCapExceeded)
+	wantErr(t, l.Reserve(bg, rk("r2"), req(walletA, dest, "0.000001", "1", true), time.Minute, nil), engine.ErrCapExceeded)
 	c.Advance(time.Nanosecond)
 	mustReserve(t, l, "r3", req(walletA, dest, "100", "1", true))
-	if err := l.Commit(bg, "r3", "0x3", nil); err != nil {
+	if err := l.Commit(bg, rk("r3"), "0x3", nil); err != nil {
 		t.Fatal(err)
 	}
 	// Both spends are still inside 24h: counted once each, no double count.
@@ -235,7 +290,7 @@ func TestWindowRollover(t *testing.T) {
 	if microToDecimal(v) != "200" || n != 2 {
 		t.Fatalf("24h usage %s / %d", microToDecimal(v), n)
 	}
-	wantErr(t, l.Reserve(bg, "r4", req(walletA, dest, "50.000001", "1", true), time.Minute, nil), engine.ErrCapExceeded)
+	wantErr(t, l.Reserve(bg, rk("r4"), req(walletA, dest, "50.000001", "1", true), time.Minute, nil), engine.ErrCapExceeded)
 	c.Advance(24*time.Hour + 24*time.Minute)
 	if v, n, _ := l.Usage(req(walletA, dest, "", "", true), ScopeWallet, 24*time.Hour); v.Sign() != 0 || n != 0 {
 		t.Fatalf("spend not dropped after 24h: %s / %d", v, n)
@@ -245,16 +300,16 @@ func TestWindowRollover(t *testing.T) {
 // With no price, USD caps fail closed and unit/count caps still bound loss.
 func TestUnpricedRequests(t *testing.T) {
 	l := newLimiter(t, newClock(), Rule{Scope: ScopeWallet, Window: "1h", MaxUSD: "100"})
-	wantErr(t, l.Reserve(bg, "r1", req(walletA, dest, "", "5", true), time.Minute, nil), ErrUnpriced)
+	wantErr(t, l.Reserve(bg, rk("r1"), req(walletA, dest, "", "5", true), time.Minute, nil), ErrUnpriced)
 
 	l = newLimiter(t, newClock(),
 		Rule{Scope: ScopeWalletAsset, Window: "1h", MaxUnits: "1000"},
 		Rule{Scope: ScopeWallet, Window: "1h", MaxCount: 3})
 	mustReserve(t, l, "r1", req(walletA, dest, "", "600", true))
-	wantErr(t, l.Reserve(bg, "r2", req(walletA, dest, "", "401", true), time.Minute, nil), engine.ErrCapExceeded)
+	wantErr(t, l.Reserve(bg, rk("r2"), req(walletA, dest, "", "401", true), time.Minute, nil), engine.ErrCapExceeded)
 	mustReserve(t, l, "r3", req(walletA, dest, "", "400", true))
 	mustReserve(t, l, "r4", req(walletA, dest, "", "0", true))
-	wantErr(t, l.Reserve(bg, "r5", req(walletA, dest, "", "0", true), time.Minute, nil), engine.ErrCapExceeded) // 4th tx
+	wantErr(t, l.Reserve(bg, rk("r5"), req(walletA, dest, "", "0", true), time.Minute, nil), engine.ErrCapExceeded) // 4th tx
 }
 
 // Per-transaction caps (CS-123, FR-LIM-1) judge each request on its own: at
@@ -289,7 +344,7 @@ func TestPerTxCaps(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			l := newLimiter(t, newClock(), c.rule)
-			err := l.Reserve(bg, "r1", c.er, time.Minute, nil)
+			err := l.Reserve(bg, rk("r1"), c.er, time.Minute, nil)
 			switch {
 			case c.name == "pct malformed fails closed":
 				if err == nil || errors.Is(err, engine.ErrCapExceeded) {
@@ -314,7 +369,7 @@ func TestUnknownDestinationCountCap(t *testing.T) {
 	l := newLimiter(t, newClock(), Rule{Scope: ScopeDestination, Window: "24h", MaxCount: 2, UnknownDestinationsOnly: true})
 	mustReserve(t, l, "u1", req(walletA, dest, "1", "1", false))
 	mustReserve(t, l, "u2", req(walletA, dest, "1", "1", false))
-	wantErr(t, l.Reserve(bg, "u3", req(walletA, dest, "1", "1", false), time.Minute, nil), engine.ErrCapExceeded)
+	wantErr(t, l.Reserve(bg, rk("u3"), req(walletA, dest, "1", "1", false), time.Minute, nil), engine.ErrCapExceeded)
 	for i := range 5 {
 		mustReserve(t, l, fmt.Sprintf("k%d", i), req(walletA, "0xknown", "1", "1", true))
 	}
@@ -345,7 +400,7 @@ func TestSoftCapFlagsInsteadOfDenying(t *testing.T) {
 		}
 		id := fmt.Sprintf("s%d", i)
 		mustReserve(t, l, id, er)
-		if err := l.Commit(bg, id, "0x"+id, nil); err != nil {
+		if err := l.Commit(bg, rk(id), "0x"+id, nil); err != nil {
 			t.Fatal(err)
 		}
 		c.Advance(time.Minute)
@@ -355,7 +410,7 @@ func TestSoftCapFlagsInsteadOfDenying(t *testing.T) {
 		t.Fatal("6th transfer to a new destination not flagged")
 	}
 	// An unflagged copy (as if it raced past Enrich) is denied outright.
-	wantErr(t, l.Reserve(bg, "raced", req(walletA, dest, "1", "1", false), time.Minute, nil), engine.ErrCapExceeded)
+	wantErr(t, l.Reserve(bg, rk("raced"), req(walletA, dest, "1", "1", false), time.Minute, nil), engine.ErrCapExceeded)
 	// The flagged request reaches Reserve only if policy allowed it (approved).
 	mustReserve(t, l, "approved", sixth)
 
@@ -468,14 +523,14 @@ func TestCapacityHeldWhileCommitInFlight(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Reserve(bg, "r1", req(walletA, dest, "60", "1", true), time.Minute, nil); err != nil {
+	if err := l.Reserve(bg, rk("r1"), req(walletA, dest, "60", "1", true), time.Minute, nil); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
-	go func() { done <- l.Commit(bg, "r1", "0xr1", nil) }()
+	go func() { done <- l.Commit(bg, rk("r1"), "0xr1", nil) }()
 	<-g.entered
 	c.Advance(2 * time.Minute) // r1's reservation lapses mid-write
-	if err := l.Reserve(bg, "r2", req(walletA, dest, "60", "1", true), time.Minute, nil); !errors.Is(err, engine.ErrCapExceeded) {
+	if err := l.Reserve(bg, rk("r2"), req(walletA, dest, "60", "1", true), time.Minute, nil); !errors.Is(err, engine.ErrCapExceeded) {
 		t.Fatalf("r2: %v, want CAP_EXCEEDED while r1's commit is in flight", err)
 	}
 	close(g.release)
@@ -492,7 +547,7 @@ func TestStoreFailureChangesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Reserve(bg, "r1", req(walletA, dest, "10", "1", true), time.Minute, nil); err == nil || errors.Is(err, engine.ErrCapExceeded) {
+	if err := l.Reserve(bg, rk("r1"), req(walletA, dest, "10", "1", true), time.Minute, nil); err == nil || errors.Is(err, engine.ErrCapExceeded) {
 		t.Fatalf("err = %v, want a persistence error", err)
 	}
 	if got := usd(t, l, req(walletA, dest, "", "", true), ScopeWallet); got != "0" {
@@ -525,10 +580,10 @@ func TestBoltRestartKeepsCaps(t *testing.T) {
 	}
 	l, db, _ := open()
 	entry := &model.AuditEntry{Type: model.AuditDecision, Body: map[string]any{"request_id": "r1"}}
-	if err := l.Reserve(bg, "r1", req(walletA, dest, "60", "1", true), time.Minute, entry); err != nil {
+	if err := l.Reserve(bg, rk("r1"), req(walletA, dest, "60", "1", true), time.Minute, entry); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Commit(bg, "r1", "0x1", &model.AuditEntry{Type: model.AuditCommit, Body: map[string]any{"request_id": "r1"}}); err != nil {
+	if err := l.Commit(bg, rk("r1"), "0x1", &model.AuditEntry{Type: model.AuditCommit, Body: map[string]any{"request_id": "r1"}}); err != nil {
 		t.Fatal(err)
 	}
 	mustReserve(t, l, "r2", req(walletA, dest, "30", "1", true)) // live
@@ -539,8 +594,8 @@ func TestBoltRestartKeepsCaps(t *testing.T) {
 	if got := usd(t, l, req(walletA, dest, "", "", true), ScopeWallet); got != "90" {
 		t.Fatalf("restart reset usage: %s", got)
 	}
-	wantErr(t, l.Reserve(bg, "r3", req(walletA, dest, "10.000001", "1", true), time.Minute, nil), engine.ErrCapExceeded)
-	wantErr(t, l.Reserve(bg, "r1", req(walletA, dest, "1", "1", true), time.Minute, nil), ErrDuplicateReservation)
+	wantErr(t, l.Reserve(bg, rk("r3"), req(walletA, dest, "10.000001", "1", true), time.Minute, nil), engine.ErrCapExceeded)
+	wantErr(t, l.Reserve(bg, rk("r1"), req(walletA, dest, "1", "1", true), time.Minute, nil), ErrDuplicateReservation)
 	c.Advance(time.Minute) // r2 lapses
 	if got := usd(t, l, req(walletA, dest, "", "", true), ScopeWallet); got != "60" {
 		t.Fatalf("after r2 lapsed: %s", got)
@@ -567,7 +622,7 @@ func TestReserveAndAuditAreAtomic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = l.Reserve(bg, "r1", req(walletA, dest, "10", "1", true), time.Minute, &model.AuditEntry{Type: model.AuditDecision, Body: 1})
+	err = l.Reserve(bg, rk("r1"), req(walletA, dest, "10", "1", true), time.Minute, &model.AuditEntry{Type: model.AuditDecision, Body: 1})
 	wantErr(t, err, engine.ErrAuditUnavailable)
 	if got := usd(t, l, req(walletA, dest, "", "", true), ScopeWallet); got != "0" {
 		t.Fatalf("unaudited reservation exists: %s", got)
@@ -744,7 +799,7 @@ func concurrentCaps(t *testing.T, st Store) {
 				amt := fmt.Sprintf("%d.%02d", cents/100, cents%100)
 				id := fmt.Sprintf("req-%d-%d", i, op)
 				ttl := time.Duration(30+rng.IntN(90)) * time.Second
-				if err := l.Reserve(bg, id, req(wallet, dest, amt, fmt.Sprint(rng.IntN(400)), true), ttl, nil); err != nil {
+				if err := l.Reserve(bg, rk(id), req(wallet, dest, amt, fmt.Sprint(rng.IntN(400)), true), ttl, nil); err != nil {
 					if !errors.Is(err, engine.ErrCapExceeded) && !errors.Is(err, errFlaky) {
 						t.Errorf("reserve: %v", err)
 					}
@@ -753,7 +808,7 @@ func concurrentCaps(t *testing.T, st Store) {
 				o := &outcome{wallet: wallet, usd: mustUSD(amt), state: StateReserved}
 				switch p := rng.IntN(20); {
 				case p < 2: // 10% commit; the rest release or lapse, so capacity recycles
-					err := l.Commit(bg, id, "0x"+id, nil)
+					err := l.Commit(bg, rk(id), "0x"+id, nil)
 					switch {
 					case err == nil, errors.Is(err, ErrReservationExpired): // late commit still records spend
 						o.state = StateCommitted
@@ -762,7 +817,7 @@ func concurrentCaps(t *testing.T, st Store) {
 						t.Errorf("commit: %v", err)
 					}
 				case p < 11:
-					err := l.Release(bg, id, nil)
+					err := l.Release(bg, rk(id), nil)
 					switch {
 					case err == nil:
 						o.state = StateReleased
@@ -860,10 +915,10 @@ func TestReserveAndCommitInOneUnit(t *testing.T) {
 	run := func(id string, fail bool) error {
 		u := db.NewUnit()
 		ctx := store.WithUnit(bg, u)
-		if err := l.Reserve(ctx, id, req(walletA, dest, "60", "1", true), time.Minute, &model.AuditEntry{Type: model.AuditDecision, Body: map[string]any{"request_id": id}}); err != nil {
+		if err := l.Reserve(ctx, rk(id), req(walletA, dest, "60", "1", true), time.Minute, &model.AuditEntry{Type: model.AuditDecision, Body: map[string]any{"request_id": id}}); err != nil {
 			t.Fatal(err)
 		}
-		if err := l.Commit(ctx, id, "0x"+id, &model.AuditEntry{Type: model.AuditCommit, Body: map[string]any{"request_id": id}}); err != nil {
+		if err := l.Commit(ctx, rk(id), "0x"+id, &model.AuditEntry{Type: model.AuditCommit, Body: map[string]any{"request_id": id}}); err != nil {
 			t.Fatal(err)
 		}
 		if got := usd(t, l, probe, ScopeWallet); got != "60" {
@@ -883,7 +938,7 @@ func TestReserveAndCommitInOneUnit(t *testing.T) {
 	if recs, _ := s.Load(); len(recs) != 0 {
 		t.Fatalf("%d records on disk after a failed unit", len(recs))
 	}
-	if err := l.Commit(bg, "r1", "0xr1", nil); !errors.Is(err, ErrUnknownReservation) {
+	if err := l.Commit(bg, rk("r1"), "0xr1", nil); !errors.Is(err, ErrUnknownReservation) {
 		t.Fatalf("r1 after failed unit: %v", err)
 	}
 	if err := run("r2", false); err != nil {
@@ -921,7 +976,7 @@ func TestRecordsPastRetentionAreCompacted(t *testing.T) {
 	}
 	reserve := func(id string) {
 		u := db.NewUnit()
-		if err := l.Reserve(store.WithUnit(bg, u), id, req(walletA, dest, "1", "1", true), time.Minute,
+		if err := l.Reserve(store.WithUnit(bg, u), rk(id), req(walletA, dest, "1", "1", true), time.Minute,
 			&model.AuditEntry{Type: model.AuditDecision, Body: map[string]any{"request_id": id}}); err != nil {
 			t.Fatal(err)
 		}
