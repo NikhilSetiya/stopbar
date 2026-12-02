@@ -9,7 +9,7 @@ Estimates are focused build days for one engineer. IDs are stable; reference the
 | Phase | Tasks | Est. days |
 |---|---|---|
 | Phase 0 - Foundations (weeks 0-2) | 9 | 9 |
-| Phase 1 - Agent-wallet MVP (weeks 2-8) | 45 | 79 |
+| Phase 1 - Agent-wallet MVP (weeks 2-8) | 47 | 82 |
 | Phase 1R - Research track (parallel, weeks 4-10) | 13 | 25.5 |
 | Phase 2 - Corpus & community (weeks 8-12) | 6 | 12.5 |
 | Phase 3 - Code-mode agents (months 3-9) | 7 | 35 |
@@ -92,6 +92,7 @@ Everything else in Phase 1 hardens or widens the slice after it's public.
 | CS-146 | EIP-7702 / type-4 defense | Deny type-4 (EIP-7702 SetCode) by default (tx_type is const 2 at the wire; add tests). Gatekeeper refuses to sign for a `from` wallet carrying delegation code (0xef0100||addr) unless the target is operator-vetted (signer.DelegatedTo + Adapter.CodeAt/ExpectedDelegates; wire CodeAt in stopbard once it has a chain RPC). Add a corpus entry for the delegation-code refusal once CodeAt is wired. | type-4 rejected at the gateway; adapter refuses an unexpected-delegation wallet and fails closed on a code-read error; corpus entry blocks. | 2d | CS-162 | HLD §4 |
 | CS-144 | Decoder fuzzing | Go native fuzz targets on calldata. | 24h fuzz run with no panics. | 1d | CS-141 |  |
 | CS-514 | Off-chain signature requests | eth_signTypedData / personal_sign as an action kind: decode EIP-712 (Permit, Permit2 PermitSingle/Batch, Seaport) into intents with the same flags (unlimited_approval etc.). Until then wallet providers must refuse off-chain signing. | Permit2 PermitSingle with max amount denied; benign typed data renders. | 3d | CS-141 | LLD §6 |
+| CS-515 | More off-chain typed data + NFT pricing | Decode Permit2 SignatureTransfer (PermitTransferFrom / PermitBatchTransferFrom, incl. witness variants) and Seaport BulkOrder (Merkle tree of OrderComponents) into intents (today: unknown_call -> escalate); price NFT offers in the chain enricher (today an ERC-721 offer fails closed: no decimals()). | Max PermitTransferFrom denied; a BulkOrder containing a zero-consideration order denied; a priced NFT listing allowed under caps. | 2d | CS-514 | LLD §6.1a |
 
 ### E6 Escalation
 
@@ -99,6 +100,7 @@ Everything else in Phase 1 hardens or widens the slice after it's public.
 |---|---|---|---|---|---|---|
 | CS-151 | Approver keys + CLI approvals | Ed25519 approver keys (ADR 0005, spec/approval-signature-v1.md) replace API-key approval everywhere: escalation approve/reject, breaker reset, contact additions. `stopbar approve/reject <id>`, `breaker reset`, `contacts approve` and both SDKs sign locally; M-of-N distinct owners (-approval-quorum, -breaker-quorum; >= 2 in production); a key bound to the requester cannot approve. On quorum, re-run enrich -> policy -> limiter -> sign against current state with approvals as policy context (LLD §9 step 5); never replay the escalated decision. | Wrong hash or key rejected; quorum honoured. Approval after the cap filled or price moved yields deny/escalate, not allow (test). Conformance vectors for every verification check; demos approve 2-of-2; e2e lifecycle, breaker and contacts scripts sign with approver keys. | 2d | CS-104 | FR-ESC-1,2 |
 | CS-152 | Escalation lifecycle | Create, poll (/v1/decisions), timeout -> deny, reject -> deny. | E2E: escalate -> approve -> signed tx returned. | 1.5d | CS-151 | FR-ESC-3 |
+| CS-153 | Approval binding to policy | Escalation approval object v2 (spec/approval-signature-v1.md §2, ADR 0010): sign policy_bundle_hash alongside payload_hash; GET /v1/approvals returns the active bundle hash; CLI and both SDKs sign it; v1 escalation envelopes never accepted. A stored vote counts only while its bundle is the active one (compared on every replay, so across a restart on a new bundle); discarded votes audited in the write that drops them. Breaker-reset and contact objects unchanged (no policy dependence). | Policy change with 1 of 2 votes cast: the new-bundle vote does not reach quorum alone, the old-bundle envelope is refused APPROVAL_SIG_POLICY_CHANGED and changes no state, two fresh votes allow; the same envelope twice executes once (DUPLICATE_VOTE before quorum, ALREADY_RESOLVED after); invalidated votes and refusals audited; restart on a changed bundle in e2e lifecycle; conformance vectors incl. a refused v1 signature. | 1d | CS-151,CS-152 | FR-ESC-2, LLD §9 |
 
 ### E7 Decision & signer
 
