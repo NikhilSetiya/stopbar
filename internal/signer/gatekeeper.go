@@ -26,7 +26,10 @@ type Engine interface {
 	ApproveWith(ctx context.Context, id string, sig approval.SignedEscalation, exec engine.Execute) (model.Decision, error)
 	Reject(ctx context.Context, id string, sig approval.SignedEscalation) (model.Decision, error)
 	Status(ctx context.Context, id string) (model.EscalationStatus, error)
-	Commit(ctx context.Context, requestID, txRef string) error
+	// CommitLive commits only a live reservation: the signed bytes have not
+	// left stopbard, so a lapsed reservation is never committed late; the
+	// gatekeeper discards them instead (CS-197).
+	CommitLive(ctx context.Context, requestID, txRef string) error
 	Release(ctx context.Context, requestID, reason string) error
 }
 
@@ -75,7 +78,7 @@ func (g *Gatekeeper) execute(ctx context.Context, d model.Decision, req model.Ac
 		g.release(ctx, req.ID, "adapter refused: "+adapterCode(err))
 		return refused(d)
 	}
-	if err := g.Engine.Commit(ctx, req.ID, hash.Hex()); err != nil {
+	if err := g.Engine.CommitLive(ctx, req.ID, hash.Hex()); err != nil {
 		g.log().Error("gatekeeper: commit after signing failed; discarding the signature", "request_id", req.ID, "err", err)
 		g.release(ctx, req.ID, "commit failed after signing; signature discarded")
 		return refused(d)

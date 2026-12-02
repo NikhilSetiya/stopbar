@@ -121,6 +121,11 @@ func (l *fakeLimiter) Release(_ context.Context, id string, rec *model.AuditEntr
 	return l.record(rec)
 }
 
+// CommitLive is Commit for these fakes: they model no expiry.
+func (l *fakeLimiter) CommitLive(ctx context.Context, id, txRef string, rec *model.AuditEntry) error {
+	return l.Commit(ctx, id, txRef, rec)
+}
+
 // Void records which reservations were voided (Engine.Abandon).
 func (l *fakeLimiter) Void(_ context.Context, id string, rec *model.AuditEntry) error {
 	l.mu.Lock()

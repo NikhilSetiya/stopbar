@@ -356,6 +356,7 @@ type fakeEngine struct {
 	mu                sync.Mutex
 	commits, releases []string
 	commitErr         error
+	lapsed            bool // CommitLive finds the reservation lapsed
 	outcome           model.Outcome
 	signAs            *auth.Identity       // token identity override (default: the ctx identity)
 	pending           *model.ActionRequest // the escalation ApproveWith re-runs
@@ -409,6 +410,16 @@ func (f *fakeEngine) Commit(_ context.Context, id, txRef string) error {
 	f.commits = append(f.commits, id+"@"+txRef)
 	return f.commitErr
 }
+
+// CommitLive records a commit unless the test says the reservation lapsed
+// (then nothing is recorded, as the engine does).
+func (f *fakeEngine) CommitLive(ctx context.Context, id, txRef string) error {
+	if f.lapsed {
+		return engine.ErrReservationExpired
+	}
+	return f.Commit(ctx, id, txRef)
+}
+
 func (f *fakeEngine) Release(_ context.Context, id, reason string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

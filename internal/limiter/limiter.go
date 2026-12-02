@@ -587,6 +587,23 @@ func (l *Limiter) lockSettled(ctx context.Context, id string) {
 // still records the spend (loss bounding must count what happened) and
 // returns ErrReservationExpired.
 func (l *Limiter) Commit(ctx context.Context, id, txRef string, ae *model.AuditEntry) error {
+	return l.commit(ctx, id, txRef, ae, false)
+}
+
+// ErrLapsedNotCommitted: CommitLive found the reservation lapsed and recorded
+// nothing. It wraps ErrReservationExpired.
+var ErrLapsedNotCommitted = fmt.Errorf("%w (not committed)", ErrReservationExpired)
+
+// CommitLive implements engine.Limiter: Commit for a caller that has not
+// released anything yet (gatekeeper mode: stopbard holds the signed tx). A
+// lapsed reservation is not committed at all: it returns
+// ErrLapsedNotCommitted, records no spend and writes nothing, and the caller
+// must discard the tx. So a gatekeeper commit is never late (CS-197).
+func (l *Limiter) CommitLive(ctx context.Context, id, txRef string, ae *model.AuditEntry) error {
+	return l.commit(ctx, id, txRef, ae, true)
+}
+
+func (l *Limiter) commit(ctx context.Context, id, txRef string, ae *model.AuditEntry, requireLive bool) error {
 	l.lockSettled(ctx, id)
 	defer l.mu.Unlock() // re-taken after each durable write
 	now := l.clock()
@@ -602,6 +619,9 @@ func (l *Limiter) Commit(ctx context.Context, id, txRef string, ae *model.AuditE
 		return fmt.Errorf("%w: %s", ErrAlreadyCommitted, id)
 	}
 	late := !e.counted
+	if late && requireLive {
+		return fmt.Errorf("%w: %s", ErrLapsedNotCommitted, id)
+	}
 	rec := e.Record
 	rec.State, rec.TxRef = StateCommitted, txRef
 	t := now

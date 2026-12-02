@@ -64,6 +64,10 @@ type PolicyResult struct {
 type Limiter interface {
 	Reserve(ctx context.Context, id string, req model.EnrichedRequest, ttl time.Duration, rec *model.AuditEntry) error
 	Commit(ctx context.Context, id, txRef string, rec *model.AuditEntry) error
+	// CommitLive commits only a live reservation: a lapsed one is left
+	// uncommitted (ErrReservationExpired, nothing recorded). Gatekeeper mode
+	// uses it, since its tx has not left stopbard yet.
+	CommitLive(ctx context.Context, id, txRef string, rec *model.AuditEntry) error
 	Release(ctx context.Context, id string, rec *model.AuditEntry) error
 	// Void releases a reservation even if committed: only for an evaluation
 	// whose answer never left stopbard (Engine.Abandon, CS-197).
@@ -1055,6 +1059,20 @@ func (e *Engine) Abandon(ctx context.Context, requestID string) {
 	if err := e.resolve(ctx, &pe, model.EscalationDenied, d, "", now, model.AuditDecision, map[string]any{"decision": d}); err != nil {
 		e.unaudited(requestID, err)
 	}
+}
+
+// CommitLive commits an allowed action only if its reservation is still
+// live (gatekeeper mode, CS-197): a lapsed reservation is not committed late,
+// nothing is recorded, and the caller must discard its signed tx.
+func (e *Engine) CommitLive(ctx context.Context, requestID, txRef string) error {
+	rec := &model.AuditEntry{Type: model.AuditCommit, Body: addIdentity(ctx, map[string]any{"request_id": requestID, "tx_ref": txRef})}
+	if err := e.record(ctx, func(ctx context.Context) error { return e.cfg.Limiter.CommitLive(ctx, requestID, txRef, rec) }); err != nil {
+		if errors.Is(err, ErrAuditUnavailable) {
+			return failed(CodeAudit, err)
+		}
+		return failed(CodeLimiter, err)
+	}
+	return nil
 }
 
 // Release abandons an allowed action and frees its reservation. The reason
