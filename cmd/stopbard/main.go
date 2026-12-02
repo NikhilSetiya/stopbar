@@ -106,6 +106,10 @@ func main() {
 		log.Error("stopbard config", "err", err)
 		os.Exit(1)
 	}
+	if err := validateStoreTimeout(*storeTimeout, engine.DefaultDecisionTTL); err != nil {
+		log.Error("stopbard config", "err", err)
+		os.Exit(1)
+	}
 	if err := serve(*listen, *stateDir, devOpts{world: *devWorld, policies: *policies, decisionKey: *decisionKey,
 		wallet: *devWallet, tenant: *tenant, checkpointEvery: *checkpointEvery, authKeys: *authKeys, ratePerMin: *ratePerMin,
 		breakerQuorum: *breakerQuorum, approvalQuorum: *approvalQuorum, pendingTTL: *pendingTTL, coolingOff: *coolingOff, escalationRetention: *escalationRetention, storeTimeout: *storeTimeout, approversFile: *approversFile,
@@ -113,6 +117,27 @@ func main() {
 		log.Error("stopbard exiting", "err", err)
 		os.Exit(1)
 	}
+}
+
+// storeTimeoutShare is how much of a reservation's lifetime the store wait
+// may take: at most a quarter. A reservation lives DecisionTTL from the
+// moment it is checked; its evaluation can wait up to the store timeout for
+// durability, and an advisory caller still needs time to broadcast and commit
+// after that. A store timeout near the reservation lifetime would make late
+// commits (spend recorded past the cap) the norm under a slow disk (LLD §7.3a).
+const storeTimeoutShare = 4
+
+// validateStoreTimeout refuses a store timeout that is not positive or not
+// comfortably shorter than the reservation lifetime (CS-197).
+func validateStoreTimeout(storeTimeout, reservationTTL time.Duration) error {
+	if storeTimeout <= 0 {
+		return fmt.Errorf("-store-timeout must be positive, got %s", storeTimeout)
+	}
+	if limit := reservationTTL / storeTimeoutShare; storeTimeout > limit {
+		return fmt.Errorf("-store-timeout %s is too long for the %s reservation lifetime: at most %s (1/%d), so a reservation cannot lapse while its own evaluation waits for the disk",
+			storeTimeout, reservationTTL, limit, storeTimeoutShare)
+	}
+	return nil
 }
 
 // applyConfigFile reads a JSON config and fills any flag not given on the

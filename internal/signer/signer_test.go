@@ -427,6 +427,23 @@ func (f *fakeEngine) Release(_ context.Context, id, reason string) error {
 	return nil
 }
 
+// TestGatekeeperNeverCommitsALapsedReservation (CS-197): if the reservation
+// lapsed before the gatekeeper commits, nothing is committed (no spend for a
+// tx that never left), the signed tx is discarded, and the caller gets a
+// deny.
+func TestGatekeeperNeverCommitsALapsedReservation(t *testing.T) {
+	r := newRig(t)
+	e := &fakeEngine{r: r, outcome: model.Allow, lapsed: true}
+	g := &Gatekeeper{Engine: e, Adapter: r.adapter}
+	d, _ := g.Evaluate(auth.WithIdentity(context.Background(), who), request(action()))
+	if d.Outcome != model.Deny || d.SignedTx != "" || d.TxHash != "" || len(e.commits) != 0 || len(e.releases) != 1 {
+		t.Fatalf("lapsed reservation: %+v commits=%v releases=%v", d, e.commits, e.releases)
+	}
+	if last := d.Reasons[len(d.Reasons)-1]; last.Code != CodeAdapter {
+		t.Fatalf("reason %+v", last)
+	}
+}
+
 func TestGatekeeper(t *testing.T) {
 	r := newRig(t)
 	e := &fakeEngine{r: r, outcome: model.Allow}
