@@ -29,14 +29,14 @@ func (s slowAudit) Append(ctx context.Context, typ model.AuditRecordType, body a
 
 type slowLimiter struct{ *fakeLimiter }
 
-func (s slowLimiter) Commit(ctx context.Context, id, txRef string, rec *model.AuditEntry) error {
+func (s slowLimiter) Commit(ctx context.Context, ref ReservationRef, txRef string, rec *model.AuditEntry) error {
 	time.Sleep(5 * time.Millisecond)
-	return s.fakeLimiter.Commit(ctx, id, txRef, rec)
+	return s.fakeLimiter.Commit(ctx, ref, txRef, rec)
 }
 
-func (s slowLimiter) Release(ctx context.Context, id string, rec *model.AuditEntry) error {
+func (s slowLimiter) Release(ctx context.Context, ref ReservationRef, rec *model.AuditEntry) error {
 	time.Sleep(5 * time.Millisecond)
-	return s.fakeLimiter.Release(ctx, id, rec)
+	return s.fakeLimiter.Release(ctx, ref, rec)
 }
 
 // doneEvaluator signals when the engine has finished a request, whether or
@@ -144,9 +144,9 @@ func TestCommitAndReleaseSurviveCallerCancellation(t *testing.T) {
 		}
 		var err error
 		if op == "commit" {
-			err = e.Commit(gone, req.ID, "0xabc")
+			err = e.Commit(gone, "test", req.ID, "0xabc")
 		} else {
-			err = e.Release(gone, req.ID, "client")
+			err = e.Release(gone, "test", req.ID, "client")
 		}
 		if err != nil {
 			t.Fatalf("%s after the caller went away: %v", op, err)

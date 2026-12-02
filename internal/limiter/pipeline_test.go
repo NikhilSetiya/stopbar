@@ -117,7 +117,7 @@ func openClawWorld(limits ...limiter.Rule) *devstub.World {
 	}
 }
 
-func newPipeline(t *testing.T, w *devstub.World, cfg limiter.Config) *pipeline {
+func newPipeline(t *testing.T, w *devstub.World, cfg limiter.Config, tweak ...func(*engine.Config)) *pipeline {
 	t.Helper()
 	db, err := store.OpenTemp()
 	if err != nil {
@@ -144,14 +144,18 @@ func newPipeline(t *testing.T, w *devstub.World, cfg limiter.Config) *pipeline {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng, err := engine.New(engine.Config{
+	ecfg := engine.Config{
 		Decoders: []engine.Decoder{evm.Decoder{}}, Enrichers: []engine.Enricher{w, lim},
 		Policy: b, Limiter: lim, Audit: lg,
 		Signer:         &decision.Signer{Keys: ring, Iss: "stopbar:test", Aud: "signer:test"},
 		Pending:        &memPending{m: map[string]engine.PendingEscalation{}, log: lg},
 		Approvers:      approvers,
 		ApprovalQuorum: 1, // single-signer flow for these tests; the breaker's own quorum is set via cfg.BreakerQuorum
-	})
+	}
+	for _, f := range tweak {
+		f(&ecfg)
+	}
+	eng, err := engine.New(ecfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +210,7 @@ func TestCircuitBreakerThroughEngine(t *testing.T) {
 	if d.Outcome != model.Allow {
 		t.Fatalf("first transfer: %s %v", d.Outcome, d.Reasons)
 	}
-	if err := p.eng.Commit(bg, "req_0", "0xabc"); err != nil {
+	if err := p.eng.Commit(bg, "test", "req_0", "0xabc"); err != nil {
 		t.Fatal(err)
 	}
 	// An escalation recorded before the trip, to approve after it.
