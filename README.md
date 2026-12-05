@@ -146,10 +146,10 @@ export PYTHONPATH=sdk/python   # the SDK, stdlib only (or: pip install ./sdk/pyt
 python3 examples/quickstart/agent.py | tee stopbar/agent.out
 eval "$(grep '^export ' stopbar/agent.out)"   # PAYMENT and POISONED: the two escalations' request ids
 
-# 5. the approvers: 2-of-2 on the payment (the first signature alone leaves it pending), reject the look-alike
-stopbar approve "$PAYMENT" --approver-key stopbar/approver-1.key --url "$STOPBAR_URL" --key "$STOPBAR_KEY" || true
-stopbar approve "$PAYMENT" --approver-key stopbar/approver-2.key --url "$STOPBAR_URL" --key "$STOPBAR_KEY"
-stopbar reject "$POISONED" --approver-key stopbar/approver-1.key --url "$STOPBAR_URL" --key "$STOPBAR_KEY"
+# 5. the approvers: 2-of-2 on the payment (the first signature alone leaves it pending), reject the look-alike (--yes skips the confirm prompt; run without it to read the rendered intent first)
+stopbar approve "$PAYMENT" --approver-key stopbar/approver-1.key --url "$STOPBAR_URL" --key "$STOPBAR_KEY" --yes || true
+stopbar approve "$PAYMENT" --approver-key stopbar/approver-2.key --url "$STOPBAR_URL" --key "$STOPBAR_KEY" --yes
+stopbar reject "$POISONED" --approver-key stopbar/approver-1.key --url "$STOPBAR_URL" --key "$STOPBAR_KEY" --yes
 python3 examples/quickstart/agent.py resume "$PAYMENT"   # the agent broadcasts the approved tx
 
 # 6. T3: a compromised requester with the agent's key, no SDK, forged clean provenance
