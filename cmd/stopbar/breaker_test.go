@@ -71,7 +71,7 @@ func TestBreakerCmd(t *testing.T) {
 	usd, zero := "11", "0"
 	trip := model.EnrichedRequest{Request: model.ActionRequest{Tenant: "acme", Action: model.Action{Kind: model.KindEVMTx}},
 		AmountUSD: &usd, MaxFeeUSD: &zero}
-	if err := lim.Reserve(context.Background(), "req_trip", trip, time.Minute, nil); !errors.Is(err, engine.ErrCircuitOpen) {
+	if err := lim.Reserve(context.Background(), engine.ReservationRef{Tenant: "acme", ID: "req_trip"}, trip, time.Minute, nil); !errors.Is(err, engine.ErrCircuitOpen) {
 		t.Fatalf("trip: %v", err)
 	}
 

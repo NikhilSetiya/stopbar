@@ -404,13 +404,13 @@ func (f *fakeEngine) Status(context.Context, string) (model.EscalationStatus, er
 }
 
 func (f *fakeEngine) PolicyBundleHash() string { return "sha256:" + strings.Repeat("a", 64) }
-func (f *fakeEngine) Commit(_ context.Context, id, txRef string) error {
+func (f *fakeEngine) Commit(_ context.Context, _, id, txRef string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.commits = append(f.commits, id+"@"+txRef)
 	return f.commitErr
 }
-func (f *fakeEngine) Release(_ context.Context, id, reason string) error {
+func (f *fakeEngine) Release(_ context.Context, _, id, reason string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.releases = append(f.releases, id+": "+reason)

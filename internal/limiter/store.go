@@ -41,6 +41,8 @@ type Record struct {
 	// it over HTTP (CS-105).
 	Tenant string `json:"tenant,omitempty"`
 	Agent  string `json:"agent,omitempty"`
+	// Eval is the evaluation that made the reservation (engine.ReservationRef).
+	Eval string `json:"eval,omitempty"`
 }
 
 func fromRecord(r Record) (*entry, error) {
@@ -100,7 +102,11 @@ func (MemStore) PutBreaker(model.BreakerStatus, ...*model.AuditEntry) error {
 func (MemStore) LoadBreakers() ([]model.BreakerStatus, error) { return nil, nil }
 
 var (
-	boltBucket    = []byte("limiter_reservations_v1")
+	// v2 keys records by (created, tenant, id) (recordKey). v1 keyed them by
+	// (created, id) or id alone, so two tenants' reservations under one id
+	// could collide; NewBoltStore migrates v1 into v2 once.
+	boltBucket    = []byte("limiter_reservations_v2")
+	boltBucketV1  = []byte("limiter_reservations_v1")
 	breakerBucket = []byte("limiter_breakers_v1")
 )
 
@@ -118,7 +124,41 @@ func NewBoltStore(db *store.DB, log *audit.Log) (*BoltStore, error) {
 			return nil, err
 		}
 	}
+	if err := db.Update(migrateV1); err != nil {
+		return nil, fmt.Errorf("limiter: migrating %s: %w", boltBucketV1, err)
+	}
 	return &BoltStore{db: db, log: log}, nil
+}
+
+// migrateV1 moves every v1 record, under either of its key forms, to its v2
+// key and drops the v1 bucket, in one transaction: all of it or none. The
+// values are unchanged, so committed spend and live reservations keep
+// counting. Pre-fix, one id named one record whatever the tenant, so no two
+// v1 records share a v2 key; should two anyway, a committed one is kept (spend
+// is never dropped).
+func migrateV1(tx *bolt.Tx) error {
+	v1 := tx.Bucket(boltBucketV1)
+	if v1 == nil {
+		return nil
+	}
+	v2 := tx.Bucket(boltBucket)
+	err := v1.ForEach(func(k, v []byte) error {
+		var r Record
+		if err := json.Unmarshal(v, &r); err != nil {
+			return fmt.Errorf("record %q: %w", k, err)
+		}
+		if old := v2.Get(recordKey(r)); old != nil {
+			var o Record
+			if json.Unmarshal(old, &o) == nil && o.State == StateCommitted {
+				return nil
+			}
+		}
+		return v2.Put(recordKey(r), v)
+	})
+	if err != nil {
+		return err
+	}
+	return tx.DeleteBucket(boltBucketV1)
 }
 
 func (s *BoltStore) PutBreaker(b model.BreakerStatus, entries ...*model.AuditEntry) error {
@@ -191,8 +231,6 @@ func (s *BoltStore) PutCtx(ctx context.Context, r Record, entry *model.AuditEntr
 	}
 	return s.db.Write(ctx, func(tx *bolt.Tx) error {
 		bk := tx.Bucket(boltBucket)
-		// The pre-CS-197 key, if this record has one (a no-op otherwise).
-		_ = bk.Delete([]byte(r.ID))
 		// Keys sort by creation, so inserts append; 0.9 leaves headroom for the commit rewrite.
 		bk.FillPercent = 0.9
 		if err := bk.Put(recordKey(r), b); err != nil {
@@ -205,15 +243,15 @@ func (s *BoltStore) PutCtx(ctx context.Context, r Record, entry *model.AuditEntr
 	}, after)
 }
 
-// recordKey is created(8 bytes, big-endian Unix ns) || id: records sort by
-// creation, so new ones append at the end of the B+tree instead of dirtying
-// a random leaf page each (request ids are client-chosen), and retention
-// compaction deletes from the front (CS-197). Records written before this
-// are keyed by id alone; Load reads both, and Put and Delete remove the old
-// key.
+// recordKey is created(8 bytes, big-endian Unix ns) || uvarint(len(tenant))
+// || tenant || id: records sort by creation, so new ones append at the end of
+// the B+tree instead of dirtying a random leaf page each (request ids are
+// client-chosen), and retention compaction deletes from the front (CS-197).
+// The length prefix keeps (tenant, id) pairs from colliding (CS-122).
 func recordKey(r Record) []byte {
-	k := binary.BigEndian.AppendUint64(make([]byte, 0, 8+len(r.ID)), uint64(r.Created.UnixNano()))
-	return append(k, r.ID...)
+	k := binary.BigEndian.AppendUint64(make([]byte, 0, 8+binary.MaxVarintLen64+len(r.Tenant)+len(r.ID)), uint64(r.Created.UnixNano()))
+	k = binary.AppendUvarint(k, uint64(len(r.Tenant)))
+	return append(append(k, r.Tenant...), r.ID...)
 }
 
 func (s *BoltStore) DeleteCtx(ctx context.Context, recs []Record) {
@@ -221,7 +259,6 @@ func (s *BoltStore) DeleteCtx(ctx context.Context, recs []Record) {
 		bk := tx.Bucket(boltBucket)
 		for _, r := range recs {
 			_ = bk.Delete(recordKey(r))
-			_ = bk.Delete([]byte(r.ID))
 		}
 		return nil
 	}, nil)
@@ -232,9 +269,6 @@ func (s *BoltStore) Delete(recs []Record) error {
 		bk := tx.Bucket(boltBucket)
 		for _, r := range recs {
 			if err := bk.Delete(recordKey(r)); err != nil {
-				return err
-			}
-			if err := bk.Delete([]byte(r.ID)); err != nil {
 				return err
 			}
 		}

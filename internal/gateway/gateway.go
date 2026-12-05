@@ -100,9 +100,9 @@ type Approver interface {
 // settle it. Commit and Release return model.ErrUnknownReservation,
 // ErrReservationExpired or ErrAlreadyCommitted for an id with nothing to act on.
 type Actions interface {
-	Owner(id string) (tenant, agent string, ok bool)
-	Commit(ctx context.Context, id, txRef string) error
-	Release(ctx context.Context, id, reason string) error
+	Owner(tenant, id string) (agent string, ok bool)
+	Commit(ctx context.Context, tenant, id, txRef string) error
+	Release(ctx context.Context, tenant, id, reason string) error
 }
 
 // Breaker is the tenant circuit breaker as the gateway sees it (CS-124, the
@@ -706,17 +706,17 @@ func (g *Gateway) settle(w http.ResponseWriter, r *http.Request, commit bool) er
 	if aerr != nil {
 		return withID(aerr, id)
 	}
-	tenant, agent, ok := g.actions.Owner(id)
-	if !ok || tenant != identity.Tenant || agent != identity.AgentID {
+	agent, ok := g.actions.Owner(identity.Tenant, id)
+	if !ok || agent != identity.AgentID {
 		if ok {
-			g.auditReject(r.Context(), identity, model.ActionRequest{ID: id, Tenant: tenant, Actor: model.Actor{AgentID: agent}}, "not the requester of this reservation")
+			g.auditReject(r.Context(), identity, model.ActionRequest{ID: id, Tenant: identity.Tenant, Actor: model.Actor{AgentID: agent}}, "not the requester of this reservation")
 		}
 		return withID(fail(CodeNotFound, "no reservation for that id"), id)
 	}
 	ctx := auth.WithIdentity(r.Context(), identity) // the settler is in the audit record
 	out := map[string]any{"request_id": id}
 	if commit {
-		err = g.actions.Commit(ctx, id, body.TxRef)
+		err = g.actions.Commit(ctx, identity.Tenant, id, body.TxRef)
 		out["state"], out["tx_ref"] = "committed", body.TxRef
 		if errors.Is(err, model.ErrReservationExpired) {
 			err, out["late"] = nil, true // a late commit still records the spend (LLD §7.3a)
@@ -726,7 +726,7 @@ func (g *Gateway) settle(w http.ResponseWriter, r *http.Request, commit bool) er
 		if reason == "" {
 			reason = "client"
 		}
-		err = g.actions.Release(ctx, id, reason)
+		err = g.actions.Release(ctx, identity.Tenant, id, reason)
 		out["state"] = "released"
 	}
 	switch {

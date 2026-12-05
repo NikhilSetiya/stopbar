@@ -89,7 +89,7 @@ func (l *fakeLimiter) record(rec *model.AuditEntry) error {
 	return nil
 }
 
-func (l *fakeLimiter) Reserve(_ context.Context, id string, _ model.EnrichedRequest, _ time.Duration, rec *model.AuditEntry) error {
+func (l *fakeLimiter) Reserve(_ context.Context, ref ReservationRef, _ model.EnrichedRequest, _ time.Duration, rec *model.AuditEntry) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.reserveErr != nil {
@@ -98,35 +98,35 @@ func (l *fakeLimiter) Reserve(_ context.Context, id string, _ model.EnrichedRequ
 	if err := l.record(rec); err != nil {
 		return err
 	}
-	l.reserved = append(l.reserved, id)
+	l.reserved = append(l.reserved, ref.ID)
 	return nil
 }
-func (l *fakeLimiter) Commit(_ context.Context, id, _ string, rec *model.AuditEntry) error {
+func (l *fakeLimiter) Commit(_ context.Context, ref ReservationRef, _ string, rec *model.AuditEntry) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if err := l.record(rec); err != nil {
 		return err
 	}
-	l.commits = append(l.commits, id)
+	l.commits = append(l.commits, ref.ID)
 	return nil
 }
 
 // Release counts every attempt, but like the real limiter it writes nothing
 // (no audit record) for an ID that holds no reservation.
-func (l *fakeLimiter) Release(_ context.Context, id string, rec *model.AuditEntry) error {
+func (l *fakeLimiter) Release(_ context.Context, ref ReservationRef, rec *model.AuditEntry) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.released = append(l.released, id)
-	if !slices.Contains(l.reserved, id) {
+	l.released = append(l.released, ref.ID)
+	if !slices.Contains(l.reserved, ref.ID) {
 		return ErrUnknownReservation
 	}
 	return l.record(rec)
 }
 
-func (l *fakeLimiter) Owner(id string) (string, string, bool) {
+func (l *fakeLimiter) Owner(tenant, id string) (string, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return "test", "agent", slices.Contains(l.reserved, id)
+	return "agent", tenant == "test" && slices.Contains(l.reserved, id)
 }
 
 type breakerFunc func(context.Context, string) (bool, error)
@@ -448,17 +448,17 @@ func TestCommitAndReleaseAreAudited(t *testing.T) {
 	r := newRig()
 	e := r.engine(t)
 	r.limiter.reserved = []string{"req-1", "req-2", "req-3"}
-	if err := e.Commit(context.Background(), "req-1", "0xabc"); err != nil {
+	if err := e.Commit(context.Background(), "test", "req-1", "0xabc"); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Release(context.Background(), "req-2", "client"); err != nil {
+	if err := e.Release(context.Background(), "test", "req-2", "client"); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Join([]string{string(r.audit.records[0]), string(r.audit.records[1])}, ",") != "commit,release" {
 		t.Fatalf("records %v", r.audit.records)
 	}
 	r.audit.err = errors.New("disk full")
-	if err := e.Commit(context.Background(), "req-3", "0xdef"); err == nil {
+	if err := e.Commit(context.Background(), "test", "req-3", "0xdef"); err == nil {
 		t.Fatal("unaudited commit reported success")
 	}
 }
@@ -1065,17 +1065,17 @@ func TestCommitReleaseCarryIdentityAndDomainErrors(t *testing.T) {
 	e := r.engine(t)
 	r.limiter.reserved = []string{"req-1"}
 	ctx := auth.WithIdentity(context.Background(), auth.Identity{Tenant: "test", AgentID: "agent", KeyID: "ak_agent"})
-	if err := e.Commit(ctx, "req-1", "0xabc"); err != nil {
+	if err := e.Commit(ctx, "test", "req-1", "0xabc"); err != nil {
 		t.Fatal(err)
 	}
 	if id, ok := r.audit.bodies[0]["identity"].(auth.Identity); !ok || id.KeyID != "ak_agent" {
 		t.Fatalf("commit audit body lacks identity: %+v", r.audit.bodies[0])
 	}
-	if err := e.Release(ctx, "nope", "client"); !errors.Is(err, ErrUnknownReservation) {
+	if err := e.Release(ctx, "test", "nope", "client"); !errors.Is(err, ErrUnknownReservation) {
 		t.Fatalf("Release(unknown) = %v, want it to unwrap to ErrUnknownReservation", err)
 	}
-	if tenant, agent, ok := e.Owner("req-1"); !ok || tenant != "test" || agent != "agent" {
-		t.Fatalf("Owner = %q %q %v", tenant, agent, ok)
+	if agent, ok := e.Owner("test", "req-1"); !ok || agent != "agent" {
+		t.Fatalf("Owner = %q %v", agent, ok)
 	}
 }
 

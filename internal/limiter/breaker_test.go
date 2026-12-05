@@ -99,18 +99,18 @@ func TestCircuitBreakerTripAndQuorumReset(t *testing.T) {
 
 	mustReserve(t, l, "r1", req(walletA, dest, "60", "1", true))
 	// 60 + 41 > 100: the request trips the breaker, not a plain cap.
-	wantErr(t, l.Reserve(bg, "r2", req(walletA, dest, "41", "1", true), time.Minute, nil), engine.ErrCircuitOpen)
+	wantErr(t, l.Reserve(bg, rk("r2"), req(walletA, dest, "41", "1", true), time.Minute, nil), engine.ErrCircuitOpen)
 	if !open(t, l, "acme") || open(t, l, "other") {
 		t.Fatal("breaker should be open for acme only")
 	}
 	// Every request for the tenant is refused, even a tiny one on another wallet.
-	wantErr(t, l.Reserve(bg, "r3", req(walletB, dest, "0.01", "1", true), time.Minute, nil), engine.ErrCircuitOpen)
+	wantErr(t, l.Reserve(bg, rk("r3"), req(walletB, dest, "0.01", "1", true), time.Minute, nil), engine.ErrCircuitOpen)
 	other := req(walletA, dest, "1", "1", true)
 	other.Request.Tenant = "other"
 	mustReserve(t, l, "r4", other)
 	// It stays open after the window rolls past the spend: only a reset closes it.
 	c.Advance(2 * time.Hour)
-	wantErr(t, l.Reserve(bg, "r5", req(walletA, dest, "1", "1", true), time.Minute, nil), engine.ErrCircuitOpen)
+	wantErr(t, l.Reserve(bg, rk("r5"), req(walletA, dest, "1", "1", true), time.Minute, nil), engine.ErrCircuitOpen)
 	if got := l.Counters()["stopbar_circuit_breaker_trips_total"]; got != 1 {
 		t.Fatalf("trips_total = %d, want 1", got)
 	}
@@ -135,7 +135,7 @@ func TestCircuitBreakerTripAndQuorumReset(t *testing.T) {
 	if st, err := l.ResetBreaker(bg, "acme", signReset(t, privs["alice"], "acme", "r2", c.Now(), time.Hour)); !errors.Is(err, model.ErrDuplicateVote) || len(st.Votes) != 1 {
 		t.Fatalf("repeat vote: %+v %v", st, err)
 	}
-	wantErr(t, l.Reserve(bg, "r6", req(walletA, dest, "1", "1", true), time.Minute, nil), engine.ErrCircuitOpen)
+	wantErr(t, l.Reserve(bg, rk("r6"), req(walletA, dest, "1", "1", true), time.Minute, nil), engine.ErrCircuitOpen)
 	if _, err := l.ResetBreaker(bg, "acme", approval.SignedBreakerReset{}); err == nil {
 		t.Fatal("a garbage envelope was accepted")
 	}
@@ -183,7 +183,7 @@ func TestBreakerVotesExpire(t *testing.T) {
 	ks, privs := breakerKeySet(t)
 	l, db := openBolt(t, filepath.Join(t.TempDir(), "state.db"), c, 2, ks)
 	defer func() { _ = db.Close() }()
-	wantErr(t, l.Reserve(bg, "trip", req(walletA, dest, "101", "1", true), time.Minute, nil), engine.ErrCircuitOpen)
+	wantErr(t, l.Reserve(bg, rk("trip"), req(walletA, dest, "101", "1", true), time.Minute, nil), engine.ErrCircuitOpen)
 
 	if _, err := l.ResetBreaker(bg, "acme", signReset(t, privs["alice"], "acme", "trip", c.Now(), model.BreakerVoteTTL)); err != nil {
 		t.Fatal(err)
@@ -201,7 +201,7 @@ func TestBreakerVotesExpire(t *testing.T) {
 	if err != nil || !st.Open || len(st.Votes) != 1 || len(st.ExpiredVotes) != 0 {
 		t.Fatalf("second vote after the first expired must leave it open: %+v %v", st, err)
 	}
-	wantErr(t, l.Reserve(bg, "r1", req(walletA, dest, "1", "1", true), time.Minute, nil), engine.ErrCircuitOpen)
+	wantErr(t, l.Reserve(bg, rk("r1"), req(walletA, dest, "1", "1", true), time.Minute, nil), engine.ErrCircuitOpen)
 	// Alice's vote expired, so she may vote afresh: two live distinct owners close it.
 	st, err = l.ResetBreaker(bg, "acme", signReset(t, privs["alice"], "acme", "trip", c.Now(), model.BreakerVoteTTL))
 	if err != nil || st.Open {
@@ -244,7 +244,7 @@ func TestCircuitBreakerFailsClosedWithoutAudit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rerr := l.Reserve(bg, "r1", req(walletA, dest, "101", "1", true), time.Minute, nil)
+	rerr := l.Reserve(bg, rk("r1"), req(walletA, dest, "101", "1", true), time.Minute, nil)
 	wantErr(t, rerr, engine.ErrAuditUnavailable)
 	if !open(t, l, "acme") {
 		t.Fatal("unrecorded trip left the breaker closed")
@@ -284,7 +284,7 @@ func TestResetBreakerRequiresApprovers(t *testing.T) {
 	// newLimiter has no bolt store (MemStore), so the trip itself cannot be
 	// recorded; it still opens in memory, failing closed (as
 	// TestCircuitBreakerFailsClosedWithoutAudit covers in full).
-	wantErr(t, l.Reserve(bg, "r1", req(walletA, dest, "101", "1", true), time.Minute, nil), engine.ErrAuditUnavailable)
+	wantErr(t, l.Reserve(bg, rk("r1"), req(walletA, dest, "101", "1", true), time.Minute, nil), engine.ErrAuditUnavailable)
 	_, privs := breakerKeySet(t)
 	if _, err := l.ResetBreaker(bg, "acme", signReset(t, privs["alice"], "acme", "r1", c.Now(), time.Hour)); err == nil {
 		t.Fatal("reset succeeded with no approver keys configured")
@@ -298,7 +298,7 @@ func TestResetBreakerWrongTripIsRefused(t *testing.T) {
 	ks, privs := breakerKeySet(t)
 	l, db := openBolt(t, filepath.Join(t.TempDir(), "state.db"), c, 2, ks)
 	defer func() { _ = db.Close() }()
-	wantErr(t, l.Reserve(bg, "trip1", req(walletA, dest, "101", "1", true), time.Minute, nil), engine.ErrCircuitOpen)
+	wantErr(t, l.Reserve(bg, rk("trip1"), req(walletA, dest, "101", "1", true), time.Minute, nil), engine.ErrCircuitOpen)
 	var ve *approval.VerifyError
 	_, err := l.ResetBreaker(bg, "acme", signReset(t, privs["alice"], "acme", "wrong-trip", c.Now(), time.Hour))
 	if !errors.As(err, &ve) || ve.Code != approval.CodeWrongTrip {
