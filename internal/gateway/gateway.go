@@ -90,6 +90,9 @@ type Approver interface {
 	Approve(ctx context.Context, id string, sig approval.SignedEscalation) (model.Decision, error)
 	Reject(ctx context.Context, id string, sig approval.SignedEscalation) (model.Decision, error)
 	Status(ctx context.Context, id string) (model.EscalationStatus, error)
+	// PolicyBundleHash is the active policy bundle's hash, which an
+	// escalation approval signs (spec/approval-signature-v1.md §2).
+	PolicyBundleHash() string
 }
 
 // Actions settles an allowed request's reservation (CS-105, Engine.Commit and
@@ -97,9 +100,9 @@ type Approver interface {
 // settle it. Commit and Release return model.ErrUnknownReservation,
 // ErrReservationExpired or ErrAlreadyCommitted for an id with nothing to act on.
 type Actions interface {
-	Owner(id string) (tenant, agent string, ok bool)
-	Commit(ctx context.Context, id, txRef string) error
-	Release(ctx context.Context, id, reason string) error
+	Owner(tenant, id string) (agent string, ok bool)
+	Commit(ctx context.Context, tenant, id, txRef string) error
+	Release(ctx context.Context, tenant, id, reason string) error
 }
 
 // Breaker is the tenant circuit breaker as the gateway sees it (CS-124, the
@@ -590,7 +593,10 @@ func (g *Gateway) resolve(w http.ResponseWriter, r *http.Request, route string,
 type EscalationToSign struct {
 	EscalationID string `json:"escalation_id"`
 	PayloadHash  string `json:"payload_hash"`
-	Tenant       string `json:"tenant"`
+	// PolicyBundleHash is the active policy bundle (spec §2, v2): a vote
+	// signed against it counts only while stopbard runs this bundle.
+	PolicyBundleHash string `json:"policy_bundle_hash"`
+	Tenant           string `json:"tenant"`
 	// MaxExpiry is now (the gateway's clock) plus approval.MaxExpiryAhead:
 	// the latest expiry a signature can carry and still verify if submitted
 	// immediately.
@@ -624,8 +630,8 @@ func (g *Gateway) approvalToSign(w http.ResponseWriter, r *http.Request) error {
 		return withID(fail(CodeNotFound, "no pending escalation for that id"), id)
 	}
 	return g.writeJSON(w, "/v1/approvals", http.StatusOK, EscalationToSign{
-		EscalationID: id, PayloadHash: st.Decision.PayloadHash, Tenant: st.Request.Tenant,
-		MaxExpiry: g.clock().Add(approval.MaxExpiryAhead).Unix(), Rendered: st.Rendered,
+		EscalationID: id, PayloadHash: st.Decision.PayloadHash, PolicyBundleHash: g.approver.PolicyBundleHash(),
+		Tenant: st.Request.Tenant, MaxExpiry: g.clock().Add(approval.MaxExpiryAhead).Unix(), Rendered: st.Rendered,
 	})
 }
 
@@ -703,17 +709,17 @@ func (g *Gateway) settle(w http.ResponseWriter, r *http.Request, commit bool) er
 	if aerr != nil {
 		return withID(aerr, id)
 	}
-	tenant, agent, ok := g.actions.Owner(id)
-	if !ok || tenant != identity.Tenant || agent != identity.AgentID {
+	agent, ok := g.actions.Owner(identity.Tenant, id)
+	if !ok || agent != identity.AgentID {
 		if ok {
-			g.auditReject(r.Context(), identity, model.ActionRequest{ID: id, Tenant: tenant, Actor: model.Actor{AgentID: agent}}, "not the requester of this reservation")
+			g.auditReject(r.Context(), identity, model.ActionRequest{ID: id, Tenant: identity.Tenant, Actor: model.Actor{AgentID: agent}}, "not the requester of this reservation")
 		}
 		return withID(fail(CodeNotFound, "no reservation for that id"), id)
 	}
 	ctx := auth.WithIdentity(r.Context(), identity) // the settler is in the audit record
 	out := map[string]any{"request_id": id}
 	if commit {
-		err = g.actions.Commit(ctx, id, body.TxRef)
+		err = g.actions.Commit(ctx, identity.Tenant, id, body.TxRef)
 		out["state"], out["tx_ref"] = "committed", body.TxRef
 		if errors.Is(err, model.ErrReservationExpired) {
 			err, out["late"] = nil, true // a late commit still records the spend (LLD §7.3a)
@@ -723,7 +729,7 @@ func (g *Gateway) settle(w http.ResponseWriter, r *http.Request, commit bool) er
 		if reason == "" {
 			reason = "client"
 		}
-		err = g.actions.Release(ctx, id, reason)
+		err = g.actions.Release(ctx, identity.Tenant, id, reason)
 		out["state"] = "released"
 	}
 	switch {

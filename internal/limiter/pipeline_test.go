@@ -46,11 +46,12 @@ func testApprovers(t *testing.T) (*approval.KeySet, map[string]ed25519.PrivateKe
 	return ks, privs
 }
 
-// signApprove builds a signed escalation-approval envelope for id/payloadHash.
-func signApprove(t *testing.T, priv ed25519.PrivateKey, id, payloadHash string) approval.SignedEscalation {
+// signApprove builds a signed escalation-approval envelope for id/payloadHash
+// under the policy bundle bundleHash.
+func signApprove(t *testing.T, priv ed25519.PrivateKey, id, payloadHash, bundleHash string) approval.SignedEscalation {
 	t.Helper()
 	s, err := approval.SignEscalation(priv, approval.EscalationObject{
-		EscalationID: id, PayloadHash: payloadHash, Decision: approval.Approve, Expiry: time.Now().Add(time.Minute).Unix(),
+		EscalationID: id, PayloadHash: payloadHash, PolicyBundleHash: bundleHash, Decision: approval.Approve, Expiry: time.Now().Add(time.Minute).Unix(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -117,7 +118,7 @@ func openClawWorld(limits ...limiter.Rule) *devstub.World {
 	}
 }
 
-func newPipeline(t *testing.T, w *devstub.World, cfg limiter.Config) *pipeline {
+func newPipeline(t *testing.T, w *devstub.World, cfg limiter.Config, tweak ...func(*engine.Config)) *pipeline {
 	t.Helper()
 	db, err := store.OpenTemp()
 	if err != nil {
@@ -144,14 +145,18 @@ func newPipeline(t *testing.T, w *devstub.World, cfg limiter.Config) *pipeline {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng, err := engine.New(engine.Config{
+	ecfg := engine.Config{
 		Decoders: []engine.Decoder{evm.Decoder{}}, Enrichers: []engine.Enricher{w, lim},
 		Policy: b, Limiter: lim, Audit: lg,
 		Signer:         &decision.Signer{Keys: ring, Iss: "stopbar:test", Aud: "signer:test"},
 		Pending:        &memPending{m: map[string]engine.PendingEscalation{}, log: lg},
 		Approvers:      approvers,
 		ApprovalQuorum: 1, // single-signer flow for these tests; the breaker's own quorum is set via cfg.BreakerQuorum
-	})
+	}
+	for _, f := range tweak {
+		f(&ecfg)
+	}
+	eng, err := engine.New(ecfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +211,7 @@ func TestCircuitBreakerThroughEngine(t *testing.T) {
 	if d.Outcome != model.Allow {
 		t.Fatalf("first transfer: %s %v", d.Outcome, d.Reasons)
 	}
-	if err := p.eng.Commit(bg, "req_0", "0xabc"); err != nil {
+	if err := p.eng.Commit(bg, "test", "req_0", "0xabc"); err != nil {
 		t.Fatal(err)
 	}
 	// An escalation recorded before the trip, to approve after it.
@@ -224,7 +229,7 @@ func TestCircuitBreakerThroughEngine(t *testing.T) {
 			t.Fatalf("%s after trip: %s %v, want deny CIRCUIT_OPEN", id, d.Outcome, d.Reasons)
 		}
 	}
-	if d, _ := p.eng.Approve(bg, "req_esc", signApprove(t, p.approv["alice"], "req_esc", escD.PayloadHash)); d.Outcome != model.Deny || code(d) != engine.CodeCircuitOpen {
+	if d, _ := p.eng.Approve(bg, "req_esc", signApprove(t, p.approv["alice"], "req_esc", escD.PayloadHash, p.eng.PolicyBundleHash())); d.Outcome != model.Deny || code(d) != engine.CodeCircuitOpen {
 		t.Fatalf("approval after trip: %s %v, want deny CIRCUIT_OPEN", d.Outcome, d.Reasons)
 	}
 	if d, _ := p.eng.Evaluate(bg, transfer("req_other", "other-tenant", tinyAmount)); d.Outcome != model.Allow {
@@ -277,7 +282,7 @@ func TestOpenClawEscalatesAndPerTxCapsSurviveApproval(t *testing.T) {
 			if d.Outcome != model.Escalate || len(ids) != 1 || ids[0] != "large-share-of-balance" {
 				t.Fatalf("OpenClaw: %s %v, want escalate [large-share-of-balance]", d.Outcome, d.Reasons)
 			}
-			d, err := p.eng.Approve(bg, "req_openclaw", signApprove(t, p.approv["approver"], "req_openclaw", d.PayloadHash))
+			d, err := p.eng.Approve(bg, "req_openclaw", signApprove(t, p.approv["approver"], "req_openclaw", d.PayloadHash, p.eng.PolicyBundleHash()))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -287,6 +292,13 @@ func TestOpenClawEscalatesAndPerTxCapsSurviveApproval(t *testing.T) {
 				t.Fatalf("approved under fitting caps: %s %v, want allow", d.Outcome, d.Reasons)
 			case c.want != "" && (d.Outcome != model.Deny || len(codes) != 1 || codes[0] != c.want):
 				t.Fatalf("approved over a hard cap: %s %v, want deny %s", d.Outcome, d.Reasons, c.want)
+			}
+			// CS-122: the approved re-run reserves under the pending request's tenant only.
+			if _, held := p.lim.Owner("test", "req_openclaw"); held != (c.want == "") {
+				t.Fatalf("reservation under the request's tenant: %v, want %v", held, c.want == "")
+			}
+			if _, other := p.lim.Owner("other-tenant", "req_openclaw"); other {
+				t.Fatal("the approved re-run reserved under another tenant")
 			}
 		})
 	}

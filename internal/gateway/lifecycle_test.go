@@ -62,17 +62,17 @@ type fakeActions struct {
 	identity auth.Identity
 }
 
-func (f *fakeActions) Owner(id string) (string, string, bool) {
-	return "acme", "bot", id == "r1"
+func (f *fakeActions) Owner(tenant, id string) (string, bool) {
+	return "bot", tenant == "acme" && id == "r1"
 }
-func (f *fakeActions) Commit(ctx context.Context, id, txRef string) error {
+func (f *fakeActions) Commit(ctx context.Context, _, id, txRef string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.identity, _ = auth.FromContext(ctx)
 	f.calls = append(f.calls, "commit "+id+" "+txRef)
 	return f.err
 }
-func (f *fakeActions) Release(ctx context.Context, id, reason string) error {
+func (f *fakeActions) Release(ctx context.Context, _, id, reason string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.identity, _ = auth.FromContext(ctx)
@@ -108,6 +108,7 @@ func (f *fakeApprover) Reject(_ context.Context, id string, sig approval.SignedE
 	}
 	return model.Decision{RequestID: id, Outcome: model.Deny, Reasons: []model.Reason{{Code: "APPROVAL_REJECTED"}}}, nil
 }
+func (f *fakeApprover) PolicyBundleHash() string { return "sha256:" + strings.Repeat("b", 64) }
 func (f *fakeApprover) Status(ctx context.Context, id string) (model.EscalationStatus, error) {
 	if id != "e1" {
 		return model.EscalationStatus{}, model.ErrNoPending
@@ -383,6 +384,7 @@ func TestApprovalEnvelopeFailures(t *testing.T) {
 			if status == 200 {
 				maxExp, _ := got["max_expiry"].(float64)
 				if got["escalation_id"] != "e1" || got["payload_hash"] != ph || got["tenant"] != "acme" || got["rendered"] != "Send 1 ETH to 0x9f3a…7c21 [worry work baby rebel fog filter]" ||
+					got["policy_bundle_hash"] != "sha256:"+strings.Repeat("b", 64) ||
 					int64(maxExp) > time.Now().Add(approval.MaxExpiryAhead).Unix()+1 {
 					t.Fatalf("to-sign %v", got)
 				}

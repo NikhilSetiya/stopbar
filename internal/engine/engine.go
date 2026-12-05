@@ -10,6 +10,7 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -41,8 +42,11 @@ type Enricher interface {
 }
 
 // Policy evaluates the enriched request (CS-111/112: Cedar bundle + combiner).
+// Hash is the active bundle's hash: an escalation approval signs it and
+// counts only while it is unchanged (spec/approval-signature-v1.md §2).
 type Policy interface {
 	Evaluate(ctx context.Context, req model.EnrichedRequest) (PolicyResult, error)
+	Hash() string
 }
 
 // PolicyResult is the combined policy outcome.
@@ -53,21 +57,35 @@ type PolicyResult struct {
 }
 
 // Limiter holds value/velocity capacity (CS-121/122). It derives its own keys
-// and amounts from the enriched request. Reserving the same id twice must not
-// double-count. The engine releases after any failed or timed-out Reserve in
-// case a late reservation lands, and treats ErrUnknownReservation and
-// ErrReservationExpired from that Release as "nothing held".
+// and amounts from the enriched request. A reservation is keyed by (tenant,
+// request ID): request IDs are client-chosen, so one tenant's ID never names
+// another's reservation. Reserving a key that is already held or finished is
+// ErrDuplicateRequest and changes nothing: one request ID is one evaluation.
+// The engine releases after any failed or timed-out Reserve in case a late
+// reservation lands, passing its own Eval so that release can only free a
+// reservation this evaluation made (otherwise ErrNotThisEvaluation, a no-op),
+// and treats ErrUnknownReservation and ErrReservationExpired from it as
+// "nothing held".
 //
 // Each call takes the audit record describing it, and the limiter writes
 // both in one transaction (LLD §11). If the record cannot be written, the
 // state change does not happen and the error wraps ErrAuditUnavailable.
 type Limiter interface {
-	Reserve(ctx context.Context, id string, req model.EnrichedRequest, ttl time.Duration, rec *model.AuditEntry) error
-	Commit(ctx context.Context, id, txRef string, rec *model.AuditEntry) error
-	Release(ctx context.Context, id string, rec *model.AuditEntry) error
-	// Owner reports the tenant and agent a reservation was made for, so
+	Reserve(ctx context.Context, ref ReservationRef, req model.EnrichedRequest, ttl time.Duration, rec *model.AuditEntry) error
+	Commit(ctx context.Context, ref ReservationRef, txRef string, rec *model.AuditEntry) error
+	Release(ctx context.Context, ref ReservationRef, rec *model.AuditEntry) error
+	// Owner reports the agent a tenant's reservation was made for, so
 	// commit/release over HTTP (CS-105) can be scoped to the requester.
-	Owner(id string) (tenant, agent string, ok bool)
+	Owner(tenant, id string) (agent string, ok bool)
+}
+
+// ReservationRef names a reservation: the tenant and request ID it is keyed
+// by, and Eval, the evaluation that made it. Reserve records Eval; Commit and
+// Release with a non-empty Eval act only on the reservation that evaluation
+// made. The owner settling over HTTP and the gatekeeper after its own allow
+// pass an empty Eval.
+type ReservationRef struct {
+	Tenant, ID, Eval string
 }
 
 // Breaker reports whether a tenant's circuit breaker is open (CS-124, LLD
@@ -90,6 +108,12 @@ var (
 	ErrUnknownReservation = model.ErrUnknownReservation
 	ErrReservationExpired = model.ErrReservationExpired
 	ErrAlreadyCommitted   = model.ErrAlreadyCommitted
+	// ErrDuplicateRequest: the tenant already used this request ID for a
+	// reservation (live or finished). DUPLICATE_REQUEST_ID, never a token.
+	ErrDuplicateRequest = errors.New("limiter: request ID already used for a reservation")
+	// ErrNotThisEvaluation: a commit or release named a reservation another
+	// evaluation made. Nothing changes.
+	ErrNotThisEvaluation = errors.New("limiter: reservation was made by another evaluation")
 	// ErrAuditUnavailable: the audit record (and the state change it
 	// describes) could not be written.
 	ErrAuditUnavailable = errors.New("audit unavailable")
@@ -110,23 +134,24 @@ type AuditLog interface {
 
 // Reason codes (LLD §12).
 const (
-	CodePolicy          = "POLICY"
-	CodeNormalize       = "FAIL_CLOSED_NORMALIZE"
-	CodeDecoder         = "FAIL_CLOSED_DECODER"
-	CodeEnrich          = "FAIL_CLOSED_ENRICH"
-	CodePolicyFail      = "FAIL_CLOSED_POLICY"
-	CodeLimiter         = "FAIL_CLOSED_LIMITER"
-	CodeSigner          = "FAIL_CLOSED_SIGNER"
-	CodeAudit           = "FAIL_CLOSED_AUDIT"
-	CodeEngine          = "FAIL_CLOSED_ENGINE"
-	CodeCapExceeded     = "CAP_EXCEEDED"
-	CodeCircuitOpen     = "CIRCUIT_OPEN"
-	CodeApprovalExpired = "APPROVAL_EXPIRED"       // the pending window passed before approval
-	CodeApprovalSelf    = "APPROVAL_SELF_APPROVAL" // the requester tried to approve (or reject) their own escalation
-	CodeApprovalReject  = "APPROVAL_REJECTED"      // an approver rejected the escalation
-	DefaultDecisionTTL  = 60 * time.Second
-	DefaultStageTimeout = time.Second
-	DefaultAuditTimeout = 5 * time.Second
+	CodePolicy           = "POLICY"
+	CodeNormalize        = "FAIL_CLOSED_NORMALIZE"
+	CodeDecoder          = "FAIL_CLOSED_DECODER"
+	CodeEnrich           = "FAIL_CLOSED_ENRICH"
+	CodePolicyFail       = "FAIL_CLOSED_POLICY"
+	CodeLimiter          = "FAIL_CLOSED_LIMITER"
+	CodeSigner           = "FAIL_CLOSED_SIGNER"
+	CodeAudit            = "FAIL_CLOSED_AUDIT"
+	CodeEngine           = "FAIL_CLOSED_ENGINE"
+	CodeCapExceeded      = "CAP_EXCEEDED"
+	CodeCircuitOpen      = "CIRCUIT_OPEN"
+	CodeDuplicateRequest = "DUPLICATE_REQUEST_ID"   // the tenant already used this request ID for a reservation
+	CodeApprovalExpired  = "APPROVAL_EXPIRED"       // the pending window passed before approval
+	CodeApprovalSelf     = "APPROVAL_SELF_APPROVAL" // the requester tried to approve (or reject) their own escalation
+	CodeApprovalReject   = "APPROVAL_REJECTED"      // an approver rejected the escalation
+	DefaultDecisionTTL   = 60 * time.Second
+	DefaultStageTimeout  = time.Second
+	DefaultAuditTimeout  = 5 * time.Second
 	// DefaultPendingTTL is how long an escalation may wait for approval. It is
 	// separate from the request's own freshness TTL (≤5 min, checked at the
 	// gateway): approval ignores the request TTL but enforces this window.
@@ -440,7 +465,8 @@ func (e *Engine) submitVote(ctx context.Context, id string, sig approval.SignedE
 	if e.cfg.Approvers == nil {
 		return model.Decision{}, errors.New("engine: no approver keys configured; approvals are disabled")
 	}
-	want := approval.EscalationWant{EscalationID: id, PayloadHash: pe.payloadHash(),
+	bundle := e.PolicyBundleHash()
+	want := approval.EscalationWant{EscalationID: id, PayloadHash: pe.payloadHash(), PolicyBundleHash: bundle,
 		RequesterKeyID: pe.Requester.KeyID, RequesterAgentID: pe.Requester.AgentID}
 	k, verifyErr := approval.VerifyEscalation(e.cfg.Approvers, pe.Request.Tenant, sig, want, now)
 	if verifyErr != nil {
@@ -451,8 +477,13 @@ func (e *Engine) submitVote(ctx context.Context, id string, sig approval.SignedE
 		return model.Decision{}, verifyErr
 	}
 
+	// A stored vote counts only under the bundle it was signed against
+	// (spec §2): after a policy change (stopbard restarted on a new bundle)
+	// the old votes are dropped, and audited, with the next accepted vote.
+	live, stale := splitVotes(pe.Votes, bundle)
+	pe.Votes = live
 	tally := approval.NewTally(e.cfg.ApprovalQuorum, pe.Requester.KeyID, pe.Requester.AgentID)
-	for _, v := range pe.Votes {
+	for _, v := range live {
 		_, _ = tally.Add(v, now) // already verified when first stored; replay is deterministic
 	}
 	v := approval.VoteFromEscalation(k, sig)
@@ -471,8 +502,9 @@ func (e *Engine) submitVote(ctx context.Context, id string, sig approval.SignedE
 	switch res.Outcome {
 	case approval.Pending:
 		pe.Votes = append(pe.Votes, v)
-		rec := &model.AuditEntry{Type: model.AuditApproval, Body: addIdentity(ctx, map[string]any{
-			"request_id": id, "event": "vote", "kid": v.Kid, "owner": v.Owner, "decision": v.Decision})}
+		rec := &model.AuditEntry{Type: model.AuditApproval, Body: addIdentity(ctx, withInvalidated(map[string]any{
+			"request_id": id, "event": "vote", "kid": v.Kid, "owner": v.Owner, "decision": v.Decision,
+			"policy_bundle_hash": bundle}, stale))}
 		if err := e.record(ctx, func(ctx context.Context) error { return e.cfg.Pending.Put(ctx, pe, rec) }); err != nil {
 			e.unaudited(id, err)
 			return model.Decision{}, err
@@ -483,7 +515,7 @@ func (e *Engine) submitVote(ctx context.Context, id string, sig approval.SignedE
 		e.cfg.Alerts.Veto(pe.Request.Tenant, approval.VetoKindEscalation, *res.Veto)
 		out := e.deny(id, now, pe.payloadHash(), failed(CodeApprovalReject, fmt.Errorf("rejected by %s", res.Veto.Kid)))
 		pe.Votes = append(pe.Votes, v)
-		body := map[string]any{"request": pe.Request, "decision": out, "veto": res.Veto}
+		body := withInvalidated(map[string]any{"request": pe.Request, "decision": out, "veto": res.Veto}, stale)
 		if err := e.resolve(ctx, &pe, model.EscalationDenied, out, res.Veto.Kid, now, model.AuditDecision, body); err != nil {
 			e.unaudited(id, err)
 			return model.Decision{}, err // nothing changed: still pending
@@ -513,7 +545,7 @@ func (e *Engine) submitVote(ctx context.Context, id string, sig approval.SignedE
 			state = model.EscalationDenied
 		}
 		pe.Votes = append(pe.Votes, v)
-		body := map[string]any{"request_id": id, "state": state, "approvals": approvals, "decision": out}
+		body := withInvalidated(map[string]any{"request_id": id, "state": state, "approvals": approvals, "decision": out}, stale)
 		if err := e.resolve(ctx, &pe, state, out, v.Kid, now, model.AuditApproval, body); err != nil {
 			// The allow happened (reserved, perhaps signed and committed) but its
 			// resolution is not recorded: fail closed. The signed bytes never
@@ -523,6 +555,33 @@ func (e *Engine) submitVote(ctx context.Context, id string, sig approval.SignedE
 		}
 		return out, nil
 	}
+}
+
+// PolicyBundleHash is the active policy bundle's hash: what an escalation
+// approval must sign (GET /v1/approvals/{id}, spec/approval-signature-v1.md §2).
+func (e *Engine) PolicyBundleHash() string { return e.cfg.Policy.Hash() }
+
+// splitVotes separates stored votes signed against bundle from those signed
+// against any other (or, pre-v2, no) bundle.
+func splitVotes(votes []approval.Vote, bundle string) (live, stale []approval.Vote) {
+	for _, v := range votes {
+		if v.PolicyBundleHash == bundle {
+			live = append(live, v)
+		} else {
+			stale = append(stale, v)
+		}
+	}
+	return live, stale
+}
+
+// withInvalidated records, in the audit body of the write that drops them,
+// the stored votes a policy change invalidated.
+func withInvalidated(body map[string]any, stale []approval.Vote) map[string]any {
+	if len(stale) > 0 {
+		body["invalidated_votes"] = stale
+		body["invalidated_reason"] = "policy bundle changed"
+	}
+	return body
 }
 
 // approvalFailureCode maps a spec §6 VerifyError code to an engine reason
@@ -555,9 +614,11 @@ func (e *Engine) Status(ctx context.Context, id string) (model.EscalationStatus,
 	}, nil
 }
 
-// Owner reports who a reservation was made for (tenant, agent), so the gateway
-// can scope commit and release to the requester (CS-105).
-func (e *Engine) Owner(id string) (tenant, agent string, ok bool) { return e.cfg.Limiter.Owner(id) }
+// Owner reports which agent a tenant's reservation was made for, so the
+// gateway can scope commit and release to the requester (CS-105).
+func (e *Engine) Owner(tenant, id string) (agent string, ok bool) {
+	return e.cfg.Limiter.Owner(tenant, id)
+}
 
 // openPending loads a still-pending escalation for approve or reject. It
 // returns a decision instead when the window passed just now (resolved as
@@ -811,9 +872,12 @@ func (e *Engine) evaluate(ctx context.Context, req model.ActionRequest, now time
 	d.Token = token
 
 	// limiter: reserve + audit the allow, atomically.
+	// Eval tells this evaluation's reservation apart from another one that
+	// reuses (tenant, request ID), so the failure-path release frees only its own.
+	ref := ReservationRef{Tenant: req.Tenant, ID: id, Eval: rand.Text()}
 	rec := &model.AuditEntry{Type: model.AuditDecision, Body: addIdentity(ctx, map[string]any{"decision": d, "context": auditContext(er)})}
-	if err := e.call(ctx, func(ctx context.Context) error { return e.cfg.Limiter.Reserve(ctx, id, er, e.cfg.DecisionTTL, rec) }); err != nil {
-		e.release(ctx, id, "reserve failed or timed out") // a timed-out Reserve may still land
+	if err := e.call(ctx, func(ctx context.Context) error { return e.cfg.Limiter.Reserve(ctx, ref, er, e.cfg.DecisionTTL, rec) }); err != nil {
+		e.release(ctx, ref, "reserve failed or timed out") // a timed-out Reserve may still land
 		if errors.Is(err, ErrAuditUnavailable) {
 			e.unaudited(req.ID, err)
 			out := e.denyWith(d, failed(CodeAudit, err))
@@ -900,21 +964,32 @@ func limiterFailure(err error) *stageError {
 		return failed(CodeCapExceeded, err)
 	case errors.Is(err, ErrCircuitOpen):
 		return failed(CodeCircuitOpen, err)
+	case errors.Is(err, ErrDuplicateRequest):
+		return failed(CodeDuplicateRequest, err)
 	default:
 		return failed(CodeLimiter, err)
 	}
 }
 
 // release is best-effort: an unreleased reservation still expires with the
-// decision TTL.
-func (e *Engine) release(ctx context.Context, id, reason string) {
-	rec := &model.AuditEntry{Type: model.AuditRelease, Body: map[string]any{"request_id": id, "reason": reason}}
-	err := e.record(ctx, func(ctx context.Context) error { return e.cfg.Limiter.Release(ctx, id, rec) })
-	if errors.Is(err, ErrUnknownReservation) || errors.Is(err, ErrReservationExpired) {
+// decision TTL. It frees only what this evaluation (ref.Eval) reserved: a
+// reservation another evaluation holds under the same ID is left alone, and
+// that refusal is logged and audited.
+func (e *Engine) release(ctx context.Context, ref ReservationRef, reason string) {
+	body := map[string]any{"request_id": ref.ID, "tenant": ref.Tenant, "reason": reason}
+	rec := &model.AuditEntry{Type: model.AuditRelease, Body: body}
+	err := e.record(ctx, func(ctx context.Context) error { return e.cfg.Limiter.Release(ctx, ref, rec) })
+	switch {
+	case errors.Is(err, ErrUnknownReservation) || errors.Is(err, ErrReservationExpired):
 		return // nothing was held
-	}
-	if err != nil {
-		e.cfg.Logger.Warn("release after failed allow path", "request_id", id, "err", err)
+	case errors.Is(err, ErrNotThisEvaluation):
+		e.cfg.Logger.Warn("release skipped: the reservation belongs to another evaluation", "request_id", ref.ID, "tenant", ref.Tenant)
+		body["ignored"] = "the reservation belongs to another evaluation; nothing released"
+		if err := e.record(ctx, func(ctx context.Context) error { return e.cfg.Audit.Append(ctx, model.AuditRelease, body) }); err != nil {
+			e.unaudited(ref.ID, err)
+		}
+	case err != nil:
+		e.cfg.Logger.Warn("release after failed allow path", "request_id", ref.ID, "err", err)
 	}
 }
 
@@ -942,6 +1017,8 @@ func publicMessage(se *stageError) string {
 		return "value or velocity cap exceeded"
 	case CodeCircuitOpen:
 		return "circuit breaker open"
+	case CodeDuplicateRequest:
+		return "this request ID was already used; send a new one"
 	case CodeApprovalExpired:
 		return "the approval window has expired"
 	case CodeApprovalSelf:
@@ -960,9 +1037,10 @@ func publicMessage(se *stageError) string {
 
 // Commit records that the allowed action was broadcast (or, in gatekeeper
 // mode, signed). The commit and its audit record are one transaction.
-func (e *Engine) Commit(ctx context.Context, requestID, txRef string) error {
-	rec := &model.AuditEntry{Type: model.AuditCommit, Body: addIdentity(ctx, map[string]any{"request_id": requestID, "tx_ref": txRef})}
-	if err := e.record(ctx, func(ctx context.Context) error { return e.cfg.Limiter.Commit(ctx, requestID, txRef, rec) }); err != nil {
+func (e *Engine) Commit(ctx context.Context, tenant, requestID, txRef string) error {
+	rec := &model.AuditEntry{Type: model.AuditCommit, Body: addIdentity(ctx, map[string]any{"request_id": requestID, "tenant": tenant, "tx_ref": txRef})}
+	ref := ReservationRef{Tenant: tenant, ID: requestID}
+	if err := e.record(ctx, func(ctx context.Context) error { return e.cfg.Limiter.Commit(ctx, ref, txRef, rec) }); err != nil {
 		if errors.Is(err, ErrAuditUnavailable) {
 			return failed(CodeAudit, err)
 		}
@@ -973,9 +1051,10 @@ func (e *Engine) Commit(ctx context.Context, requestID, txRef string) error {
 
 // Release abandons an allowed action and frees its reservation. The reason
 // (e.g. "client", or why a signer adapter refused) is audited with it.
-func (e *Engine) Release(ctx context.Context, requestID, reason string) error {
-	rec := &model.AuditEntry{Type: model.AuditRelease, Body: addIdentity(ctx, map[string]any{"request_id": requestID, "reason": reason})}
-	if err := e.record(ctx, func(ctx context.Context) error { return e.cfg.Limiter.Release(ctx, requestID, rec) }); err != nil {
+func (e *Engine) Release(ctx context.Context, tenant, requestID, reason string) error {
+	rec := &model.AuditEntry{Type: model.AuditRelease, Body: addIdentity(ctx, map[string]any{"request_id": requestID, "tenant": tenant, "reason": reason})}
+	ref := ReservationRef{Tenant: tenant, ID: requestID}
+	if err := e.record(ctx, func(ctx context.Context) error { return e.cfg.Limiter.Release(ctx, ref, rec) }); err != nil {
 		if errors.Is(err, ErrAuditUnavailable) {
 			return failed(CodeAudit, err)
 		}

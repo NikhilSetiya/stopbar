@@ -50,9 +50,9 @@ As implemented in `internal/engine` (CS-104). Components are consumed through th
 ```go
 // engine.Engine implements gateway.Evaluator. Evaluate always returns a decision.
 Evaluate(ctx, model.ActionRequest) (model.Decision, error)
-Commit(ctx, requestID, txRef string) error   // POST /v1/actions/{id}/commit (CS-105)
-Release(ctx, requestID, reason string) error // POST /v1/actions/{id}/release
-Owner(requestID string) (tenant, agent string, ok bool) // who may settle it
+Commit(ctx, tenant, requestID, txRef string) error   // POST /v1/actions/{id}/commit (CS-105)
+Release(ctx, tenant, requestID, reason string) error // POST /v1/actions/{id}/release
+Owner(tenant, requestID string) (agent string, ok bool) // who may settle it
 // Escalation lifecycle (CS-151/152, §9): approve re-runs; exec (gatekeeper: sign + commit) runs on allow
 // with the recorded requester identity, which the token binds (decision-token v2), not the approver.
 // sig is an Ed25519-signed envelope (spec/approval-signature-v1.md); Approvers + ApprovalQuorum set M of N.
@@ -74,10 +74,11 @@ type Policy interface {
 type Limiter interface { // derives its own keys/amounts from the enriched request
     // Each call carries the audit record describing it, written in the SAME
     // transaction as the state change (failure wraps ErrAuditUnavailable).
-    Reserve(ctx, id string, req model.EnrichedRequest, ttl time.Duration, rec *model.AuditEntry) error // ErrCapExceeded, ErrCircuitOpen
-    Commit(ctx, id, txRef string, rec *model.AuditEntry) error
-    Release(ctx, id string, rec *model.AuditEntry) error // ErrUnknownReservation / ErrReservationExpired: nothing held
-    Owner(id string) (tenant, agent string, ok bool)     // the reservation's requester (CS-105)
+    // ref = ReservationRef{Tenant, ID, Eval}: keyed by (tenant, request ID); Eval is the evaluation (§7.3a).
+    Reserve(ctx, ref ReservationRef, req model.EnrichedRequest, ttl time.Duration, rec *model.AuditEntry) error // ErrCapExceeded, ErrCircuitOpen, ErrDuplicateRequest
+    Commit(ctx, ref ReservationRef, txRef string, rec *model.AuditEntry) error
+    Release(ctx, ref ReservationRef, rec *model.AuditEntry) error // ErrUnknownReservation / ErrReservationExpired: nothing held; ErrNotThisEvaluation: another's, untouched
+    Owner(tenant, id string) (agent string, ok bool)              // the reservation's requester (CS-105)
 }
 type PendingStore interface { // escalations; Put writes the record AND its audit record in one transaction
     Put(ctx, e PendingEscalation, rec *model.AuditEntry) error
@@ -125,7 +126,7 @@ Pipeline: **normalize** (bind `payload_hash`, decision-token-v1 §2) → **decod
     "on_behalf_of": "user:123"
   },
   "action": {
-    "kind": "evm_tx",                  // evm_tx | tool_call | withdrawal
+    "kind": "evm_tx",                  // evm_tx | tool_call | withdrawal | evm_typed_data | evm_personal_sign (§6.1a)
     "chain_id": 8453,
     "from": "0x…",
     "to": "0x…",
@@ -239,10 +240,10 @@ Canonicalisation: RFC 8785 (JCS).
 |---|---|---|
 | POST | `/v1/evaluate` | Evaluate an ActionRequest. Returns the Decision for every outcome: `200` allow (+ signed tx in gatekeeper mode), `202` escalate (with `escalation_id`), `403` deny. |
 | GET | `/v1/decisions/{request_id}` | Poll an escalation (CS-152): `model.EscalationStatus` (`spec/schemas/escalation_status.v1.schema.json`) with `state` pending / allowed / denied / expired and the decision. Status as safe as evaluate's: `202` pending, `200` allowed (decision carries the token, and the signed tx in gatekeeper mode), `403` denied or expired. Visible to the requester (evaluate key, same tenant and agent) and its tenant's approvers; anyone else gets `404`. A pending escalation past its window is resolved as expired (audited) when polled. |
-| POST | `/v1/actions/{request_id}/commit` | `{"tx_ref": "0x…"}`: report the broadcast tx → commit reservation (CS-105). `200 {"state":"committed"}`; same tx_ref again `200` (idempotent); a lapsed reservation still records the spend (`200`, `"late": true`); another tx_ref `409 CONFLICT`; released/unknown `404` |
+| POST | `/v1/actions/{request_id}/commit` | `{"tx_ref": "0x…"}`: report the broadcast tx → commit the reservation (CS-105). The id is looked up under the caller's authenticated tenant only (§7.3a). `200 {"state":"committed"}`; same tx_ref again `200` (idempotent); a lapsed reservation still records the spend (`200`, `"late": true`); another tx_ref `409 CONFLICT`; released/unknown `404` |
 | POST | `/v1/actions/{request_id}/release` | Optional `{"reason": "…"}`: abandon → release reservation. `200 {"state":"released"}`; again `200` (no-op, nothing audited); committed `409 CONFLICT`; lapsed `410 RESERVATION_EXPIRED`; unknown `404` |
-| GET | `/v1/approvals/{escalation_id}` | What to sign (CS-151): `{escalation_id, payload_hash, tenant, max_expiry}` for a pending escalation; resolved or unknown `404` |
-| POST | `/v1/approvals/{escalation_id}` | One signed approve vote (`approval.SignedEscalation`, spec/approval-signature-v1.md §2): `202` vote recorded, quorum not met; on quorum, re-evaluate against current state (§9) and answer with the decision's status. A signature that fails verification is a `403` deny `APPROVAL_SIG_<code>` (or `APPROVAL_SELF_APPROVAL`), audited, the escalation stays pending; same owner again `409 DUPLICATE_VOTE` |
+| GET | `/v1/approvals/{escalation_id}` | What to sign (CS-151, CS-153): `{escalation_id, payload_hash, policy_bundle_hash, tenant, max_expiry}` for a pending escalation (`policy_bundle_hash` is the active bundle); resolved or unknown `404` |
+| POST | `/v1/approvals/{escalation_id}` | One signed approve vote (`approval.SignedEscalation`, spec/approval-signature-v1.md §2): `202` vote recorded, quorum not met; on quorum, re-evaluate against current state (§9) and answer with the decision's status. A signature that fails verification is a `403` deny `APPROVAL_SIG_<code>` (or `APPROVAL_SELF_APPROVAL`), audited, the escalation stays pending; same owner again `409 DUPLICATE_VOTE`; signed under a policy bundle that is no longer active `403` deny `APPROVAL_SIG_POLICY_CHANGED`; any vote once resolved `409 ALREADY_RESOLVED` |
 | POST | `/v1/approvals/{escalation_id}/reject` | One signed reject vote: a valid one denies at once (`403 APPROVAL_REJECTED`), audited with the approver key and owner, and alerted (`stopbar_approval_rejects_total`) |
 | POST | `/v1/contacts` | Request a destination-registry addition (CS-134, §6.4): body `ContactRequest` `{address, label?}` (`spec/schemas/contact_request.v1.schema.json`), same strict body checks as evaluate. `contacts`-scoped key; tenant and requester from the key. `202` with the pending `Contact` (`spec/schemas/contact.v1.schema.json`), whose `similar_to` lists every existing entry (active or pending) it looks like; `409 CONFLICT` if the address is already registered or pending |
 | POST | `/v1/contacts/{id}/approve` | One signed approval vote on a pending addition (`approval.SignedContact`, spec/approval-signature-v1.md §3a), carried by any authenticated key of the tenant. `202` vote recorded, quorum not met; `200` once `-approval-quorum` distinct owners have signed, the contact now `cooling_off` until `active_from` = approval + `-contact-cooling-off`. A key bound to the requester `403 SELF_APPROVAL` (audited as `auth_reject`); any other failed check `400 INVALID_SIGNATURE`; same owner again `409 DUPLICATE_VOTE`; already approved `409 CONFLICT`; unknown or another tenant's `404` |
@@ -304,7 +305,7 @@ namespace Stopbar {
   entity Agent { tenant: String };
   entity Wallet { chain_id: Long, address: String };
   entity Destination { address: String };
-  action "transfer", "approve", "contract_call", "tool_call", "withdraw"
+  action "transfer", "approve", "contract_call", "sign_message", "tool_call", "withdraw"
     appliesTo {
       principal: Agent,
       resource: [Wallet],
@@ -411,6 +412,31 @@ Implemented in `internal/decode/evm` (CS-141/142). It is stdlib-only, like the t
    - An unknown selector is flagged `unknown_call` (the policy decides; the default is escalate).
 5. **Fee terms** are checked against per-chain limits (`evm.Chains`: max fee per gas, gas limit, total max fee). A transaction for an unlisted chain is a decode error, since fee sanity can't be judged without the chain.
 
+### 6.1a Off-chain signature requests (CS-514, [ADR 0007](adr/0007-offchain-signatures.md))
+
+A signed Permit, Permit2 permit or Seaport order is as good as the on-chain approval or transfer it authorises. These requests are therefore decoded by the same stdlib decoder (`evm.Decoder`, `offchain.go`), into the same intent with the same flags.
+
+- **Kinds.** `evm_typed_data` carries `typed_data` `{types, primaryType, domain, message}` exactly as `eth_signTypedData_v4` takes it. `evm_personal_sign` carries `message`, the EIP-191 bytes as 0x hex. Both carry `chain_id` and `from`, and nothing else.
+- **Validation** (`model.TypedData.Problems`, at the gateway and again in the decoder) is structural and strict, so the stdlib decoder and the signer's go-ethereum hasher read one payload one way:
+  - Every value has the one JSON shape its declared type allows. Integers are decimal strings or JSON integers within ±2^53, never hex.
+  - `bytesN` has exactly N bytes. Structs have exactly their declared members.
+  - Bare `uint`/`int` types are refused, and values nest at most 16 deep.
+  - `domain.chainId` is required and must equal `chain_id`. Domain members are declared in standard order and are never empty.
+- **Mapping.** A known primary type's declared definitions (and the types it references) must equal the canonical ones exactly. A look-alike is a decode error, so the engine fails closed (`FAIL_CLOSED_DECODER`).
+
+| Primary type | Cedar action / op | Intent |
+|---|---|---|
+| `Permit` (EIP-2612: owner, spender, value, nonce, deadline) | `approve` / `erc2612_permit_signature` | asset = `verifyingContract`, amount = value, destination = spender, expiry = deadline; `unlimited_approval` at ≥ 2^255; owner must be `from` |
+| `Permit` (DAI: holder, spender, nonce, expiry, allowed) | `approve` / `dai_permit_signature` (`…_revoke_…` when not allowed) | allowed = unlimited (amount 2^256−1); expiry 0 = never; holder must be `from` |
+| `PermitSingle` (Permit2) | `approve` / `permit2_permit_signature` | as on chain (`unlimited_approval` at ≥ 2^159); expiry = `details.expiration`; a `verifyingContract` other than canonical Permit2 is named in `human` |
+| `PermitBatch` (Permit2) | `approve` / `permit2_permit_batch_signature` | one inner approval per detail, flags unioned; no hoisted amount, so `bounded-approval` can't permit it |
+| `OrderComponents` (Seaport 1.5/1.6) | `transfer` / `seaport_order` | a single offer item's asset (none if native) and amount (max of start/end); several offers are `multi_transfer`; offerer must be `from`; no destination (anyone can fill); expiry = `endTime`; `zero_consideration` when no consideration item pays the offerer a non-zero amount |
+| anything else | `sign_message` / `typed_data` | `unknown_call`; `human` renders the domain name and message |
+| personal_sign, printable UTF-8 | `sign_message` / `personal_sign` | `human` quotes the text |
+| personal_sign, any other bytes | `sign_message` / `personal_sign_raw` | `opaque` (a hash or serialized tx: what it authorises can't be known) |
+
+`IntentSummary.expiry` is when the signed grant stops being usable (Unix seconds). The decoder flags `long_expiry` on approvals usable more than 31 days ahead. Its clock is `time.Now`, and `Decoder.Now` is an override for unit tests only. Seaport `BulkOrder` and Permit2 SignatureTransfer (`PermitTransferFrom`) aren't decoded, so they get `unknown_call`. Enrichment is unchanged: approvals count $0 spend plus `approval_usd`, and an order's offer is priced as a transfer. No fee is involved. An unpriceable offer, such as an NFT under the chain enricher, fails closed. Policy context reaches Cedar for these kinds with the wallet resource (`chain_id:from`). A `personal_sign` can only be `sign_message`, and typed data can never be `contract_call`.
+
 ### 6.2 Risk flags
 
 | Flag | Rule |
@@ -423,12 +449,14 @@ Implemented in `internal/decode/evm` (CS-141/142). It is stdlib-only, like the t
 | `multi_transfer` | more than one outflow in one transaction |
 | `new_destination` / `similar_destination` | added by the destination registry enricher (§6.4, CS-133), not the decoder: destination not registered (and not the sender) / not registered but similar to a registered address |
 | `first_time_contract` | needs a per-tenant record of contracts called (CS-142) |
-| `opaque` | nesting > depth, or a Universal Router command that isn't decoded |
+| `opaque` | nesting > depth, or a Universal Router command that isn't decoded, or `personal_sign` bytes that aren't printable text |
 | `min_out_zero` | exact-in swap with minimum output 0 (Uniswap V2/V3 routers, SwapRouter02, Universal Router) |
 | `excessive_slippage` | added by the price enricher (CS-145): for any swap at any depth (`IntentSummary.swap`), the out side is worth less than (1 − tenant max slippage, default 3%) of the in side at oracle prices. Exact-in compares the minimum output with the input; exact-out the output with the maximum input. Wrapped native is priced as native. A swap whose tokens can't both be priced sets `price_stale`, so the starter pack escalates instead of trusting an unchecked limit. |
 | `soft_cap_exceeded` | added by the limiter: the request would cross a soft (`escalate`) cap (§7.3a) |
 | `excessive_fee` | fee terms above the chain's limits (`evm.Chains`) |
-| `unknown_call` | selector unknown |
+| `unknown_call` | selector unknown; or EIP-712 typed data whose primary type isn't decoded (§6.1a) |
+| `long_expiry` | off-chain approval (permit, Permit2) usable more than 31 days ahead, or never expiring (§6.1a). The starter pack escalates |
+| `zero_consideration` | Seaport order whose consideration pays the offerer nothing (§6.1a). The starter pack denies |
 
 ### 6.3 Human rendering
 
@@ -546,9 +574,12 @@ Implemented in CS-124 (`internal/limiter/breaker.go`):
 - **Durability:** no change is acknowledged until it is written to the store (bbolt, `-state-dir`) and fsynced. On `/v1/evaluate` the write joins the evaluation's unit (§11), and the gateway answers only once the unit is durable. Capacity a change frees is applied in memory only after that. Records past retention are compacted out of the store in the next reservation's unit (best effort; `Load` prunes them too). The audit log is never compacted. On restart, state is rebuilt from the records, so restarting does not reset caps. Expiry is derived from the clock and needs no write. bbolt's file lock prevents two processes from sharing one state file. Multi-instance deployments need the Redis store (CS-306).
 - **Windows:** 60 sub-buckets each, counted conservatively. A spend stays counted for up to one sub-bucket (window/60) longer than the window, never shorter.
 - **Lifecycle:**
-  - Reserving the same request ID while it is live is a no-op, and re-using a finished ID is `ErrDuplicateReservation`.
+  - **Keying (CS-122 hotfix).** A reservation is keyed by **(tenant, request ID)**, in memory, in the store key and in every lookup (`Reserve`, `Commit`, `Release`, `Owner`). Request IDs are client-chosen and only have to be non-empty, and the nonce is keyed on (tenant, agent, nonce), so neither dedupes IDs: before this, any request reusing a live ID, from any tenant and with any payload, was answered allow with a token for its own bytes and charged nothing, and its failure-path release could free the first request's reservation while that request's token was still outstanding.
+  - Reserving a (tenant, request ID) that is already held, live or finished, whatever its payload or owner, is `ErrDuplicateRequest` and changes nothing. The engine denies it `DUPLICATE_REQUEST_ID` (audited, no token). There is no idempotent retry: one request ID is one evaluation, and a retry sends a new ID. Another tenant's use of the same ID is its own reservation, charged to its own caps.
+  - **Evaluation binding.** The engine gives each allow path an `Eval` (random, `crypto/rand`), which `Reserve` stores in the record. Its failure-path release (after a failed or timed-out `Reserve`) passes that `Eval`, and `Release` (and `Commit`) with an `Eval` acts only on the reservation that evaluation made. A late release from another evaluation that reused the ID returns `ErrNotThisEvaluation`, changes nothing, and is logged and audited (`release` record with `ignored`). The owner settling over HTTP and the gatekeeper after its own allow pass no `Eval`; they are scoped by tenant (and, over HTTP, agent) instead, and since a key is never reserved twice, the reservation they name is the one their allow made.
+  - **Store layout and migration.** Records live in bucket `limiter_reservations_v2`, keyed `created (8 bytes, big-endian Unix ns) || uvarint(len(tenant)) || tenant || id`, so they still sort by creation (CS-197) and two tenants' records can't collide. `NewBoltStore` migrates `limiter_reservations_v1` (keyed `created || id`, or `id` alone before CS-197) in one transaction on first open: every record is rewritten under its v2 key with its value unchanged, then the v1 bucket is dropped. Committed spend and live reservations keep counting and their IDs stay taken, so an upgrade neither loses spend nor reopens capacity. Records written before owners were stored have tenant `""`: they still count, and no tenant can name them.
   - Commit or release of an unknown ID returns `ErrUnknownReservation`, and of a lapsed one `ErrReservationExpired`. Committing again with the same tx_ref is a no-op; with another, or releasing a committed one, is `ErrAlreadyCommitted`. Releasing a released one is a no-op (nothing written). These errors live in `model` so the gateway maps them (CS-105).
-  - Each record stores its `tenant` and `agent` (`Owner(id)`), so only the requester can settle it over HTTP. Records from before this field have no owner and cannot be settled over HTTP (fail closed).
+  - Each record stores its `tenant` and `agent` (`Owner(tenant, id)`), so only the requester can settle it over HTTP: the gateway looks the ID up under the caller's authenticated tenant, then checks the agent. Records from before this field have no owner and cannot be settled over HTTP (fail closed).
   - **A late commit still records the spend**, so loss bounding counts what actually happened.
   - The engine treats unknown or expired IDs on its own best-effort release as "nothing held".
 - **Keys** quote each component, so requester-chosen tenant or agent IDs can't collide. Agent and tenant scopes are only as strong as authentication (CS-103), while wallet scopes are bound to the signing address.
@@ -559,7 +590,13 @@ Implemented in CS-124 (`internal/limiter/breaker.go`):
 
 ### 7.4 Properties to test
 
-- No interleaving of concurrent `Reserve` exceeds any cap. Property test: 1,000 goroutines × 20 operations. The invariant is checked under the lock after **every** state change and by 8 concurrent observers, and final usage is reconciled exactly against an independent ledger. A mutation check confirms the test fails if the cap check ignores the request's own amount.
+- **No reservation is ever granted into or over a cap.** The property test runs 1,000 goroutines × 20 operations with real clock churn, so reservations do lapse before their commit.
+  - **Every state change is labelled with its cause**, under the lock: `reserve`, `reserve-failed`, `late-commit`, `release`, `lapse`, `retention`, `load`.
+  - **Pass condition.** The test passes only if every state over a cap was entered through a `late-commit`. A late commit is spend recorded after its reservation lapsed, for a broadcast that already happened, which §7.3a allows.
+  - **Recovery.** While a late commit still holds a key over its cap, no `reserve` may be granted on that key.
+  - **On failure** the test prints the key's labelled history.
+  - **Cross-checks.** 8 concurrent observers count over-cap samples, which late commits must explain. Final usage is reconciled exactly against an independent ledger.
+  - **Mutation check:** loosening the USD cap check by $50 makes the test fail with the offending history.
 - Expired reservations always released.
 - Window rollover never double-counts or drops.
 
@@ -602,7 +639,8 @@ Rules:
 
 1. Engine creates a `PendingEscalation{request, reasons, requester, issued_at, votes}`; the quorum is `-approval-quorum` distinct approver owners (at least 2 outside `-dev-world`).
 2. Channel adapters push the rendered intent (§6.3, `rendered`). Phase 1: CLI (`stopbar approve <id> --approver-key FILE`, which reads `GET /v1/approvals/{id}`, prints the rendered intent and payload hash, asks for confirmation (`--yes` for scripts; a non-terminal stdin without it is refused), and signs locally; the SDKs sign locally without a prompt); Phase 2: Slack/Telegram with deep link to a signing page; Phase 4: WebAuthn passkeys.
-3. Approval payload = `{escalation_id, payload_hash, decision: approve|reject, expiry}`, signed with Ed25519 over `domain || JCS(object)` (spec/approval-signature-v1.md, ADR 0005). The engine verifies, in order: key configured, key's tenant, signature, decision, escalation id, payload hash recomputed from the stored action, `now < expiry ≤ now + 1h`, and (approve only) that the key's owner is not the requester. Two keys of one owner count once (`approval.Tally`).
+3. Approval payload = `{escalation_id, payload_hash, policy_bundle_hash, decision: approve|reject, expiry}` (escalation object v2), signed with Ed25519 over `domain || JCS(object)` (spec/approval-signature-v1.md, ADR 0005, ADR 0010). The engine verifies, in order: key configured, key's tenant, signature, decision, escalation id, payload hash recomputed from the stored action, policy bundle hash equal to the active bundle's (`engine.Policy.Hash()`; else `APPROVAL_SIG_POLICY_CHANGED`), `now < expiry ≤ now + 1h`, and (approve only) that the key's owner is not the requester. Two keys of one owner count once (`approval.Tally`). v1 envelopes (no bundle binding) are never accepted.
+   **Policy change while pending (CS-153):** each stored vote records the bundle it was signed against, and only votes under the active bundle are replayed into the tally. The comparison runs on every vote, so a restart on a different bundle (the bundle loads only at startup; pending escalations survive in the state file) invalidates the votes cast before it. Discarded votes are listed as `invalidated_votes` in the audit record of the next accepted vote or resolution, in the same transaction that drops them. An old-bundle envelope is refused, audited, and changes nothing; approvers re-sign under the new hash.
 4. Any `reject` → deny. Timeout (default 15m, `stopbard -pending-ttl`) → deny.
    **As implemented (CS-151/152):** an escalation is a `PendingEscalation` record (state pending → allowed | denied | expired) written in the same transaction as its audit record: the escalate decision on create; a `decision` deny `APPROVAL_REJECTED` with the approver identity on reject (with the vetoing kid and owner, alerted); a `decision` deny `APPROVAL_EXPIRED` on timeout (applied when the record is next touched: poll, approve or reject); an `approval` record (`event: vote`) for each accepted vote below quorum; an `approval` record with the final decision when the quorum's re-run allows (in gatekeeper mode after signing and committing, or `denied` if the adapter refuses). Records are kept after resolution so `GET /v1/decisions/{id}` reports the outcome; approve/reject of a resolved one is `409 ALREADY_RESOLVED`. An approver key bound to the requester may not approve (`APPROVAL_SELF_APPROVAL`, audited, stays pending) but may reject (spec §7). A signature failing any other check is a deny `APPROVAL_SIG_<code>`, audited, and the escalation stays pending; approver keys verify only for their own tenant. Transitions are serialised, so two approvers cannot both resolve one escalation. If the resolution of an approved allow cannot be recorded, the approval fails closed (`FAIL_CLOSED_AUDIT`, the signed bytes never leave). If the quorum's re-run does not allow, the votes are not spent: approvers resubmit.
 5. **Approval re-evaluates against current state.** It does not replay the old decision. When quorum is reached, the engine re-runs **enrich → policy → limiter → sign** for the same request and `payload_hash`, with the verified approvals as a policy input (`context.approvals`: count and approver IDs). An escalation can wait up to 15 minutes, and in that time prices move, velocity windows fill and the circuit breaker can trip. A human approves the world as it was, but the system signs into the world as it is. The re-run can therefore still deny (for example `CAP_EXCEEDED`, or a deny policy that now matches) or escalate again. Policies decide what an approval satisfies: an escalate policy is written as `forbid … when { … && context.approvals.count < 1 }`, while deny policies ignore approvals. The resulting decision gets a fresh `iat`/`exp` and is audited as its own record, linked to the escalation.
@@ -630,6 +668,16 @@ The adapter is edge code: it uses go-ethereum for secp256k1 and EIP-1559, which 
 5. Read the *signed* tx back and require its payload hash to equal the token's.
 
 **Gatekeeper flow:** allow → sign → `Commit(reservation, tx hash)`. `Gatekeeper.Evaluate` passes the adapter the identity the gateway authenticated; `Gatekeeper.Approve` passes the requester that `Engine.Approve` returns from the pending record (pending records keep the full `auth.Identity`, in bucket `pending_escalations_v2`). If the adapter refuses, or the commit can't be recorded, the reservation is released with the reason audited, the signed bytes are discarded, and the caller gets a 403 with `FAIL_CLOSED_ADAPTER`. `stopbar decode-tx` decodes any signed tx independently: recovered sender, every field, and its payload hash.
+
+**Off-chain requests (CS-514).** `SignMessage(ctx, token, action, requester)` serves `evm_typed_data` and `evm_personal_sign`. `SignTx` refuses those kinds and `SignMessage` refuses `evm_tx`, both before reading the token. The steps:
+
+1. Verify the token, the same as `SignTx` step 1. That includes spending it inside the evaluation's state unit (CS-197): the spent token and the commit are one transaction, and the signature is answered only once that transaction is durable. The core binds the payload's bytes (decision-token-v2 §2.4–2.5), never a digest.
+2. Find the key for `from`, refusing a delegated wallet as above.
+3. Compute the digest from the bound action only (`signer.MessageDigest`): EIP-712 via go-ethereum `apitypes` (refused unless `domain.chainId` = `chain_id`), or EIP-191 `TextHash`. No digest from the requester is ever accepted.
+4. Recompute the digest from the canonical bytes `payload_hash` covers, and refuse a mismatch (`DIGEST_MISMATCH`).
+5. Sign, recover, and require the signer to equal `from`. The signature is returned with v = 27/28.
+
+The Gatekeeper commits the reservation with the digest as `tx_ref`. The allow carries `signature` and `signing_hash`, and no `signed_tx`. `stopbar decode-sig <action.json|-> <sig>` checks it independently, giving the recomputed digest, the recovered signer and the payload hash. The corpus replay runs it for every allowed off-chain step.
 
 ### 10.2 EIP-712 (co-signer, Phase 4)
 
@@ -693,10 +741,11 @@ Implemented in `internal/audit` (CS-171/172), per `spec/audit-hash-v1.md`.
 | `FAIL_CLOSED_ENGINE` | Panic outside any component | deny |
 | `CAP_EXCEEDED` | Reserve failed | deny |
 | `CIRCUIT_OPEN` | Breaker tripped: the tripping request, then every request for the tenant until an M-of-N reset (§7.3) | deny |
+| `DUPLICATE_REQUEST_ID` | The tenant already used this request ID for a reservation, live or finished, whatever the payload (§7.3a) | deny (no token) |
 | `APPROVAL_REJECTED` | An approver rejected the escalation | deny |
 | `APPROVAL_EXPIRED` | The pending window passed before approval | deny |
 | `APPROVAL_SELF_APPROVAL` | An approver key bound to the requester tried to approve its escalation | deny (stays pending) |
-| `APPROVAL_SIG_<code>` | A signed approval failed a check (`UNKNOWN_KEY`, `WRONG_TENANT`, `MALFORMED`, `BAD_SIGNATURE`, `BAD_DECISION`, `WRONG_ESCALATION_ID`, `PAYLOAD_MISMATCH`, `EXPIRED`, `EXPIRY_TOO_FAR_AHEAD`; spec/approval-signature-v1.md §6) | deny (stays pending) |
+| `APPROVAL_SIG_<code>` | A signed approval failed a check (`UNKNOWN_KEY`, `WRONG_TENANT`, `MALFORMED`, `BAD_SIGNATURE`, `BAD_DECISION`, `WRONG_ESCALATION_ID`, `PAYLOAD_MISMATCH`, `POLICY_CHANGED`, `EXPIRED`, `EXPIRY_TOO_FAR_AHEAD`; spec/approval-signature-v1.md §6) | deny (stays pending) |
 | `NONCE_REPLAYED` / `EXPIRED` | Gateway | 400 |
 
 Panics recovered at the engine boundary → `deny`.

@@ -191,6 +191,7 @@ Controls are rated by tier (PRD §2.4): T1 injected model, T2 agent error, T3 co
 | Malicious insider changes policy | Raise caps before attack | M-of-N policy changes, policy-change audit, cooling-off period for cap increases |
 | Allowlists its own destination | Compromised requester or insider adds an attacker address (or a look-alike of a payee) to the destination registry | Additions pending until M-of-N Ed25519 approver signatures (no key bound to the requester) approve them, then a cooling-off (default 24h) before they count as known; every look-alike of an existing entry shown to the approver; removals immediate; all changes audited (CS-134, ADR 0004; CS-151, ADR 0005) |
 | Forges or steals an approval | A compromised API key (or the requester itself) approves an escalation, resets the breaker or activates a contact | Approvals are Ed25519 signatures from approver keys held only by approvers, never API keys; bound to the exact escalation and payload hash, trip or contact; at most 1h valid; M-of-N distinct owners, at least 2 in production; a key bound to the requester cannot approve (CS-151, ADR 0005, spec/approval-signature-v1.md) |
+| Approval outlives the policy it was given under | Votes cast under one policy bundle complete a quorum after the operator restarts `stopbard` on a looser bundle | Escalation approvals sign the active `policy_bundle_hash` (approval object v2); a vote counts only while that bundle is active, old-bundle envelopes are refused `POLICY_CHANGED`, discarded votes are audited, v1 (unbound) signatures are never accepted (CS-153, ADR 0010) |
 | Replays old approval | Reuse decision token | Nonce, TTL, payload-hash binding |
 | Uses another caller's approval | Present a decision token issued to a different authenticated caller | Token binds the authenticated requester identity; the signer adapter checks it against the request it signs (decision-token v2) |
 | Compromises Stopbar host | — | Isolated trust domain, co-signer mode (needs two compromises), minimal surface, external audit |
@@ -200,6 +201,7 @@ Controls are rated by tier (PRD §2.4): T1 injected model, T2 agent error, T3 co
 | Scheming agent (T4) | Hidden side task; launders taint; stays under thresholds | Caps, allowlists, circuit breaker only in v1; field-level taint in sandbox bindings (Phase 3); evaluated in Phase 1R |
 | Salami draining | Many sub-threshold transfers | Velocity caps + per-destination count caps |
 | Allowed-but-destructive action | Swap via allowlisted DEX with `amountOutMin = 0` | `min_out_zero` / `excessive_slippage` flags → deny/escalate |
+| Off-chain signature phishing | "Sign to log in" drainer: a Permit2 max permit, or a Seaport listing for 0 | Off-chain requests (`evm_typed_data`, `evm_personal_sign`) are decoded into the approval or transfer they authorise, with the same flags plus `long_expiry` / `zero_consideration`. Unreadable bytes are `opaque` and escalate. The gatekeeper signs only the digest of the bound payload (CS-514, ADR 0007) |
 | Approval fatigue | Approver rubber-stamps | Escalation-rate budget; rendering bound to payload hash |
 
 Full STRIDE table maintained in LLD §14.
