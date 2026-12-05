@@ -1,5 +1,7 @@
 # Stopbar
 
+> **Project paused (December 2026).** Stopbar is no longer under active development. The code, docs and research remain available as-is under Apache-2.0. It is alpha software: **not for real funds**, no security audit, dev-mode keys only. See [docs/research/pilots-1-2.md](docs/research/pilots-1-2.md) for what was learned.
+
 **An open-source intent firewall for signers.** Nothing gets signed — by an AI agent, a hot wallet, or an enterprise system — unless an independent policy engine clears it first. Like a runway stop bar: lit by default, and nothing crosses without clearance from an authority the requester does not control.
 
 **Live run, 2026-11-23** — a real DeepSeek agent driving AgentKit through Stopbar (gatekeeper mode, auth on) on a Base fork, prices and balances read from the chain. The agent itself submitted an unlimited USDC approval; Stopbar denied it.
