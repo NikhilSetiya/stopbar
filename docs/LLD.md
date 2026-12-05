@@ -569,7 +569,13 @@ Implemented in CS-124 (`internal/limiter/breaker.go`):
 
 ### 7.4 Properties to test
 
-- No interleaving of concurrent `Reserve` exceeds any cap. Property test: 1,000 goroutines × 20 operations. The invariant is checked under the lock after **every** state change and by 8 concurrent observers, and final usage is reconciled exactly against an independent ledger. A mutation check confirms the test fails if the cap check ignores the request's own amount.
+- **No reservation is ever granted into or over a cap.** The property test runs 1,000 goroutines × 20 operations with real clock churn, so reservations do lapse before their commit.
+  - **Every state change is labelled with its cause**, under the lock: `reserve`, `reserve-failed`, `late-commit`, `release`, `lapse`, `retention`, `load`.
+  - **Pass condition.** The test passes only if every state over a cap was entered through a `late-commit`. A late commit is spend recorded after its reservation lapsed, for a broadcast that already happened, which §7.3a allows.
+  - **Recovery.** While a late commit still holds a key over its cap, no `reserve` may be granted on that key.
+  - **On failure** the test prints the key's labelled history.
+  - **Cross-checks.** 8 concurrent observers count over-cap samples, which late commits must explain. Final usage is reconciled exactly against an independent ledger.
+  - **Mutation check:** loosening the USD cap check by $50 makes the test fail with the offending history.
 - Expired reservations always released.
 - Window rollover never double-counts or drops.
 
