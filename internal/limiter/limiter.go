@@ -6,13 +6,15 @@
 // Guarantees:
 //   - All or nothing. One Reserve checks every applicable cap on every key
 //     (tenant, agent, wallet, wallet+asset, destination) before it changes
-//     anything. A single mutex serialises Reserve, Commit and Release, so the
-//     usage of every key is within its caps at every instant.
+//     anything. A single mutex serialises the checks and in-memory changes of
+//     Reserve, Commit and Release, so the usage of every key is within its
+//     caps at every instant. The mutex is not held across a durable write.
 //   - No floats. USD is integer micro-dollars in big.Int, rounded up from
 //     decimal strings. Token amounts are raw units in big.Int.
-//   - Durable before visible. Every state change is written to the Store
-//     before it is applied in memory. If the write fails, nothing changes.
-//     Restarting a process does not reset its caps.
+//   - Durable before acknowledged. Capacity is held in memory from the check
+//     on (conservative), and a change is acknowledged only once it is durable.
+//     If the write fails, the hold is given back. Restarting a process does
+//     not reset its caps.
 //   - Time comes only from the injected clock. Expiry is derived from it on
 //     every call, so there are no timers or janitor goroutine to race.
 //
@@ -601,6 +603,23 @@ func (l *Limiter) lockSettled(ctx context.Context, k recKey) {
 // returns ErrReservationExpired. A ref with an Eval commits only the
 // reservation that evaluation made (ErrNotThisEvaluation otherwise).
 func (l *Limiter) Commit(ctx context.Context, ref engine.ReservationRef, txRef string, ae *model.AuditEntry) error {
+	return l.commit(ctx, ref, txRef, ae, false)
+}
+
+// ErrLapsedNotCommitted: CommitLive found the reservation lapsed and recorded
+// nothing. It wraps ErrReservationExpired.
+var ErrLapsedNotCommitted = fmt.Errorf("%w (not committed)", ErrReservationExpired)
+
+// CommitLive implements engine.Limiter: Commit for a caller that has not
+// released anything yet (gatekeeper mode: stopbard holds the signed tx). A
+// lapsed reservation is not committed at all: it returns
+// ErrLapsedNotCommitted, records no spend and writes nothing, and the caller
+// must discard the tx. So a gatekeeper commit is never late (CS-197).
+func (l *Limiter) CommitLive(ctx context.Context, ref engine.ReservationRef, txRef string, ae *model.AuditEntry) error {
+	return l.commit(ctx, ref, txRef, ae, true)
+}
+
+func (l *Limiter) commit(ctx context.Context, ref engine.ReservationRef, txRef string, ae *model.AuditEntry, requireLive bool) error {
 	id := ref.ID
 	l.lockSettled(ctx, recKey{ref.Tenant, id})
 	defer l.mu.Unlock() // re-taken after each durable write
@@ -620,6 +639,9 @@ func (l *Limiter) Commit(ctx context.Context, ref engine.ReservationRef, txRef s
 		return fmt.Errorf("%w: %s", ErrAlreadyCommitted, id)
 	}
 	late := !e.counted
+	if late && requireLive {
+		return fmt.Errorf("%w: %s", ErrLapsedNotCommitted, id)
+	}
 	rec := e.Record
 	rec.State, rec.TxRef = StateCommitted, txRef
 	t := now
@@ -660,6 +682,19 @@ func (l *Limiter) Commit(ctx context.Context, ref engine.ReservationRef, txRef s
 // late release from another evaluation reusing the ID is ErrNotThisEvaluation
 // and changes nothing.
 func (l *Limiter) Release(ctx context.Context, ref engine.ReservationRef, ae *model.AuditEntry) error {
+	return l.release(ctx, ref, ae, false)
+}
+
+// Void implements engine.Limiter: it releases a reservation even if it was
+// committed, for an evaluation whose answer never left stopbard (it landed
+// after the gateway had answered FAIL_CLOSED_STORE, so the signed tx was
+// discarded and nothing was broadcast; CS-197). Unknown, released or lapsed
+// records are a no-op. Never reachable over HTTP.
+func (l *Limiter) Void(ctx context.Context, ref engine.ReservationRef, ae *model.AuditEntry) error {
+	return l.release(ctx, ref, ae, true)
+}
+
+func (l *Limiter) release(ctx context.Context, ref engine.ReservationRef, ae *model.AuditEntry, void bool) error {
 	id := ref.ID
 	l.lockSettled(ctx, recKey{ref.Tenant, id})
 	defer l.mu.Unlock() // re-taken after each durable write
@@ -667,13 +702,15 @@ func (l *Limiter) Release(ctx context.Context, ref engine.ReservationRef, ae *mo
 	l.sweep(now)
 	e, ok := l.recs[recKey{ref.Tenant, id}]
 	switch {
+	case void && (!ok || e.State == StateReleased || !e.counted):
+		return nil
 	case !ok:
 		return fmt.Errorf("%w: %s", ErrUnknownReservation, id)
 	case !owned(e, ref):
 		return fmt.Errorf("%w: %s", ErrNotThisEvaluation, id)
 	case e.State == StateReleased:
 		return nil
-	case e.State == StateCommitted:
+	case e.State == StateCommitted && !void:
 		return fmt.Errorf("%w: %s", ErrAlreadyCommitted, id)
 	case !e.counted:
 		return fmt.Errorf("%w: %s", ErrReservationExpired, id)

@@ -356,6 +356,7 @@ type fakeEngine struct {
 	mu                sync.Mutex
 	commits, releases []string
 	commitErr         error
+	lapsed            bool // CommitLive finds the reservation lapsed
 	outcome           model.Outcome
 	signAs            *auth.Identity       // token identity override (default: the ctx identity)
 	pending           *model.ActionRequest // the escalation ApproveWith re-runs
@@ -410,11 +411,38 @@ func (f *fakeEngine) Commit(_ context.Context, _, id, txRef string) error {
 	f.commits = append(f.commits, id+"@"+txRef)
 	return f.commitErr
 }
+
+// CommitLive records a commit unless the test says the reservation lapsed
+// (then nothing is recorded, as the engine does).
+func (f *fakeEngine) CommitLive(ctx context.Context, tenant, id, txRef string) error {
+	if f.lapsed {
+		return engine.ErrReservationExpired
+	}
+	return f.Commit(ctx, tenant, id, txRef)
+}
+
 func (f *fakeEngine) Release(_ context.Context, _, id, reason string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.releases = append(f.releases, id+": "+reason)
 	return nil
+}
+
+// TestGatekeeperNeverCommitsALapsedReservation (CS-197): if the reservation
+// lapsed before the gatekeeper commits, nothing is committed (no spend for a
+// tx that never left), the signed tx is discarded, and the caller gets a
+// deny.
+func TestGatekeeperNeverCommitsALapsedReservation(t *testing.T) {
+	r := newRig(t)
+	e := &fakeEngine{r: r, outcome: model.Allow, lapsed: true}
+	g := &Gatekeeper{Engine: e, Adapter: r.adapter}
+	d, _ := g.Evaluate(auth.WithIdentity(context.Background(), who), request(action()))
+	if d.Outcome != model.Deny || d.SignedTx != "" || d.TxHash != "" || len(e.commits) != 0 || len(e.releases) != 1 {
+		t.Fatalf("lapsed reservation: %+v commits=%v releases=%v", d, e.commits, e.releases)
+	}
+	if last := d.Reasons[len(d.Reasons)-1]; last.Code != CodeAdapter {
+		t.Fatalf("reason %+v", last)
+	}
 }
 
 func TestGatekeeper(t *testing.T) {
