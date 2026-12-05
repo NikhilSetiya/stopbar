@@ -4,6 +4,10 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/NikhilSetiya/stopbar/internal/engine"
+	"github.com/NikhilSetiya/stopbar/internal/gateway"
 )
 
 func TestRequireLoopbackUnlessAuth(t *testing.T) {
@@ -44,5 +48,21 @@ func TestLocalKeyProvidersAreDevOnly(t *testing.T) {
 	}
 	if _, err := devEngine(devOpts{world: "x.json", decisionKey: "same", wallet: "same"}, slog.New(slog.DiscardHandler)); err == nil || !strings.Contains(err.Error(), "different files") {
 		t.Errorf("same file for decision and wallet key: %v", err)
+	}
+}
+
+// TestStoreTimeoutMustBeWellInsideTheReservationLifetime (CS-197): stopbard
+// refuses a store timeout that is not positive or longer than a quarter of
+// the reservation lifetime, so a reservation cannot lapse while its own
+// evaluation waits for the disk. The defaults fit.
+func TestStoreTimeoutMustBeWellInsideTheReservationLifetime(t *testing.T) {
+	ttl := 60 * time.Second
+	for st, ok := range map[time.Duration]bool{0: false, -time.Second: false, 5 * time.Second: true, 15 * time.Second: true, 15*time.Second + 1: false, time.Minute: false} {
+		if err := validateStoreTimeout(st, ttl); (err == nil) != ok {
+			t.Errorf("store timeout %s with %s reservations: err=%v, want ok=%v", st, ttl, err, ok)
+		}
+	}
+	if err := validateStoreTimeout(gateway.DefaultStoreTimeout, engine.DefaultDecisionTTL); err != nil {
+		t.Fatalf("the defaults do not fit: %v", err)
 	}
 }
