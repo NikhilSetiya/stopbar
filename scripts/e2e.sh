@@ -138,6 +138,9 @@ python3 scripts/e2e_breaker.py "$BIN/stopbard" "$BIN/stopbar"
 step "stopbar init -> stopbard -config: allow, escalate, 2-of-2 approve, audit verify (CS-195)"
 python3 scripts/e2e_init.py "$BIN/stopbard" "$BIN/stopbar"
 
+step "README quickstart, verbatim: init, Anvil, sample agent, 2-of-2 approve, corpus attacks, T3, audit verify (CS-198)"
+./scripts/quickstart.sh "$BIN/stopbard" "$BIN/stopbar"
+
 # Tool pins; keep in step with .github/workflows/ci.yml.
 GOLANGCI_LINT=v2.15.0
 GOVULNCHECK=v1.9.0
@@ -151,6 +154,9 @@ if ! golangci-lint --version 2>/dev/null | grep -q "version ${GOLANGCI_LINT#v} "
   echo "  go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${GOLANGCI_LINT}"
   exit 1
 fi
+step "cheap-guard: cheap/ branches cannot touch internal/, spec/, corpus/, examples/policies/, .github/workflows/"
+./scripts/test_cheap_guard.sh
+
 step golangci-lint; golangci-lint run
 if [[ "${OFFLINE:-0}" != 1 ]]; then
   step govulncheck; go run "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK}" ./...

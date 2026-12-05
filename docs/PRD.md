@@ -175,14 +175,14 @@ IDs are referenced from the [task backlog](TASKS.md).
 
 - FR-DX-1: `stopbar init` generates a starter policy for a chosen persona. Built (CS-195): `--persona agent-wallet` writes the policies plus a secure-by-default config, caps, keys and state dir (LLD §17.1).
 - FR-DX-2: Docker image and single-binary sidecar. Built by goreleaser on each `v*` tag with keyless cosign signatures and SBOMs (NFR-7); verification in [`releasing.md`](releasing.md) (CS-196).
-- FR-DX-3: Quickstart: agent wallet protected in < 30 minutes. Timed in the README quickstart: about two minutes of machine time from a cold clone.
+- FR-DX-3: Quickstart: agent wallet protected in < 30 minutes. Timed in the README quickstart: about two minutes of machine time from a cold clone. The README's end-to-end block (CS-198: init, Anvil, a sample SDK agent, a 2-of-2 approval, corpus attacks, a T3 request, audit verify) runs verbatim in the required CI job (`scripts/quickstart.sh`).
 
 ## 8. Non-functional requirements
 
 | ID | Requirement | Target |
 |---|---|---|
-| NFR-1 | Allow-path latency added | p99 < 25 ms (sidecar), < 50 ms (networked) |
-| NFR-2 | Throughput (single node) | ≥ 1,000 evaluations/sec |
+| NFR-1 | Allow-path latency added | p99 < 25 ms (sidecar), < 50 ms (networked). Measured (CS-197, [benchmarks](benchmarks.md)): met in 2 of 3 runs on a shared runner (23.19, 21.13, 28.22 ms at 1,000 rps); tail from noisy neighbours |
+| NFR-2 | Throughput (single node) | ≥ 1,000 evaluations/sec. Measured (CS-197): 1,000/s for 60 s with 0 errors in 3 of 3 runs on a shared runner |
 | NFR-3 | Availability | Fail closed; HA mode in Phase 4 |
 | NFR-4 | Determinism | 100% replay equality per policy version |
 | NFR-5 | Security | Decision keys in KMS/HSM/TEE (Phase 4); no plaintext secrets in config |

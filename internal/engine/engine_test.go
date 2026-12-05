@@ -74,10 +74,10 @@ func outcome(o model.Outcome) policyFunc {
 // fakeLimiter models the atomic store: an audit entry is written with the
 // state change, and if the audit write fails, the change does not happen.
 type fakeLimiter struct {
-	mu                          sync.Mutex
-	audit                       *fakeAudit
-	reserveErr                  error
-	reserved, released, commits []string
+	mu                                  sync.Mutex
+	audit                               *fakeAudit
+	reserveErr                          error
+	reserved, released, commits, voided []string
 }
 
 func (l *fakeLimiter) record(rec *model.AuditEntry) error {
@@ -121,6 +121,19 @@ func (l *fakeLimiter) Release(_ context.Context, ref ReservationRef, rec *model.
 	if !slices.Contains(l.reserved, ref.ID) {
 		return ErrUnknownReservation
 	}
+	return l.record(rec)
+}
+
+// CommitLive is Commit for these fakes: they model no expiry.
+func (l *fakeLimiter) CommitLive(ctx context.Context, ref ReservationRef, txRef string, rec *model.AuditEntry) error {
+	return l.Commit(ctx, ref, txRef, rec)
+}
+
+// Void records which reservations were voided (Engine.Abandon).
+func (l *fakeLimiter) Void(_ context.Context, ref ReservationRef, rec *model.AuditEntry) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.voided = append(l.voided, ref.ID)
 	return l.record(rec)
 }
 

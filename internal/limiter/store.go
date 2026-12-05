@@ -223,6 +223,9 @@ func (s *BoltStore) PutCtx(ctx context.Context, r Record, entry *model.AuditEntr
 	if err == nil && entry != nil && s.log == nil {
 		err = errors.New("limiter: no audit log configured")
 	}
+	if err == nil {
+		entry, err = audit.Prepare(entry) // the body as it is now, not at unit commit
+	}
 	if err != nil {
 		if after != nil {
 			after(err)
