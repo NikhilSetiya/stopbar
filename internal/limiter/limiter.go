@@ -164,7 +164,7 @@ type Limiter struct {
 	// afterChange, when set (tests only), runs with the lock held after every
 	// change to usage, so an invariant can be checked in every state the
 	// limiter ever passes through.
-	afterChange func(now time.Time)
+	afterChange func(now time.Time, cause string, e *entry)
 }
 
 // recKey is what a reservation is keyed by. Records written before owners
@@ -254,7 +254,7 @@ func New(cfg Config) (*Limiter, error) {
 		}
 		l.track(e)
 		if e.State == StateCommitted || (e.State == StateReserved && now.Before(e.Expires)) {
-			l.add(e)
+			l.add(e, CauseLoad)
 		}
 	}
 	l.sweep(now)
@@ -516,7 +516,7 @@ func (l *Limiter) Reserve(ctx context.Context, ref engine.ReservationRef, er mod
 	// before the unit commits.
 	e := &entry{Record: rec, amt: amt}
 	l.track(e)
-	l.add(e)
+	l.add(e, CauseReserve)
 	l.begin(ctx, e)
 	forget := l.forgetQ
 	l.forgetQ = nil
@@ -526,7 +526,7 @@ func (l *Limiter) Reserve(ctx context.Context, ref engine.ReservationRef, er mod
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		if werr != nil {
-			l.subtract(e)
+			l.subtract(e, CauseReserveFailed)
 			e.State = StateReleased // in memory only: never written, so never counted again
 			if l.recs[k] == e {
 				delete(l.recs, k)
@@ -573,7 +573,7 @@ func (l *Limiter) settled(e *entry) {
 	close(e.settling)
 	e.settling, e.unit = nil, nil
 	if e.State == StateReserved && e.counted && !l.clock().Before(e.Expires) {
-		l.subtract(e)
+		l.subtract(e, CauseLapse)
 	}
 }
 
@@ -631,7 +631,7 @@ func (l *Limiter) Commit(ctx context.Context, ref engine.ReservationRef, txRef s
 	old := e.Record
 	e.Record = rec
 	l.begin(ctx, e)
-	l.add(e)
+	l.add(e, CauseLateCommit)
 	l.mu.Unlock()
 	err := l.persist(ctx, rec, ae, func(werr error) {
 		l.mu.Lock()
@@ -639,7 +639,7 @@ func (l *Limiter) Commit(ctx context.Context, ref engine.ReservationRef, txRef s
 		if werr != nil {
 			e.Record = old
 			if late {
-				l.subtract(e)
+				l.subtract(e, CauseLateCommitFailed)
 			}
 		}
 		l.settled(e)
@@ -688,7 +688,7 @@ func (l *Limiter) Release(ctx context.Context, ref engine.ReservationRef, ae *mo
 		defer l.mu.Unlock()
 		if werr == nil {
 			e.Record = rec
-			l.subtract(e)
+			l.subtract(e, CauseRelease)
 		}
 		l.settled(e)
 	})
@@ -845,15 +845,28 @@ func (l *Limiter) used(key string, w int, now time.Time) bucket {
 	return out
 }
 
-func (l *Limiter) add(e *entry)      { l.apply(e, 1) }
-func (l *Limiter) subtract(e *entry) { l.apply(e, -1) }
+// Causes of a usage change, passed to afterChange (the property test labels
+// every state it observes with one; LLD §7.4).
+const (
+	CauseLoad             = "load"               // a record counted when state is reloaded
+	CauseReserve          = "reserve"            // a reservation granted after its cap checks
+	CauseReserveFailed    = "reserve-failed"     // a granted hold given back: its write failed
+	CauseLateCommit       = "late-commit"        // spend recorded after the reservation lapsed: the broadcast already happened
+	CauseLateCommitFailed = "late-commit-failed" // a late commit's hold given back: its write failed
+	CauseRelease          = "release"
+	CauseLapse            = "lapse" // a reservation's TTL passed before any commit
+	CauseRetention        = "retention"
+)
 
-func (l *Limiter) apply(e *entry, sign int64) {
+func (l *Limiter) add(e *entry, cause string)      { l.apply(e, 1, cause) }
+func (l *Limiter) subtract(e *entry, cause string) { l.apply(e, -1, cause) }
+
+func (l *Limiter) apply(e *entry, sign int64, cause string) {
 	if (sign > 0) == e.counted {
 		return
 	}
 	if l.afterChange != nil {
-		defer l.afterChange(l.clock())
+		defer l.afterChange(l.clock(), cause, e)
 	}
 	e.counted = sign > 0
 	usd := e.amt.usd
@@ -913,7 +926,7 @@ func (l *Limiter) sweep(now time.Time) {
 	for len(l.expiry) > 0 && !now.Before(l.expiry[0].Expires) {
 		e := heap.Pop(&l.expiry).(*entry)
 		if e.State == StateReserved && e.counted && e.settling == nil { // in flight: settled decides
-			l.subtract(e)
+			l.subtract(e, CauseLapse)
 		}
 	}
 	var forget []Record
@@ -921,7 +934,7 @@ func (l *Limiter) sweep(now time.Time) {
 	for n < len(l.byTime) && now.Sub(l.byTime[n].Created) > retention {
 		e := l.byTime[n]
 		if e.counted {
-			l.subtract(e) // committed spend older than every window
+			l.subtract(e, CauseRetention) // committed spend older than every window
 		}
 		if l.recs[keyOf(e.Record)] == e { // not a failed write whose ID was reserved again
 			delete(l.recs, keyOf(e.Record))

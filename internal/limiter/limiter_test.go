@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -685,21 +686,77 @@ func concurrentCaps(t *testing.T, st Store) {
 		mu     sync.Mutex
 		ledger = map[string]*outcome{}
 	)
-	// Every state: the hook runs under the lock after each change to usage.
-	var transitions, inLockViolations atomic.Int64
-	l.afterChange = func(now time.Time) {
-		transitions.Add(1)
-		for _, key := range []string{keys(probeA)[ScopeWallet], keys(probeB)[ScopeWallet]} {
-			if u := l.used(key, 1, now); u.usd.Cmp(walletCap) > 0 || u.count > countCap {
-				inLockViolations.Add(1)
-			}
+	// Every state, labelled with its cause. The hook runs under the lock after
+	// each change to usage. A state over a cap is allowed only if a late
+	// commit made it so: spend recorded after its reservation lapsed, for a
+	// broadcast that already happened (LLD §7.3a). A reservation granted into
+	// or over a cap is the real breach, and so is any grant on a key while a
+	// late commit still has it over (no grant until usage is back under).
+	type event struct {
+		cause, id string
+		usd       string
+		count     int64
+		over      bool
+	}
+	type watched struct {
+		name     string
+		usd      *big.Int
+		count    int64 // 0: no count cap
+		over     bool
+		history  []event
+		episodes int // times a late commit took it over the cap
+	}
+	watch := map[string]*watched{
+		keys(probeA)[ScopeWallet]: {name: "wallet A", usd: walletCap, count: countCap},
+		keys(probeB)[ScopeWallet]: {name: "wallet B", usd: walletCap, count: countCap},
+		keys(probeA)[ScopeTenant]: {name: "tenant", usd: tenantCap},
+	}
+	var (
+		transitions, lateCommits, overStates int64
+		breaches                             []string
+	)
+	l.afterChange = func(now time.Time, cause string, e *entry) {
+		transitions++
+		if cause == CauseLateCommit {
+			lateCommits++
 		}
-		if u := l.used(keys(probeA)[ScopeTenant], 1, now); u.usd.Cmp(tenantCap) > 0 {
-			inLockViolations.Add(1)
+		for _, key := range e.Keys {
+			w := watch[key]
+			if w == nil {
+				continue
+			}
+			u := l.used(key, 1, now)
+			over := u.usd.Cmp(w.usd) > 0 || (w.count > 0 && u.count > w.count)
+			w.history = append(w.history, event{cause, e.ID, microToDecimal(u.usd), u.count, over})
+			if len(w.history) > 40 {
+				w.history = w.history[1:]
+			}
+			breach := ""
+			switch {
+			case cause == CauseReserve && over:
+				breach = "a reservation was granted into or over the cap"
+			case over && !w.over && cause != CauseLateCommit:
+				breach = "usage went over the cap, and not by a late commit"
+			case over && !w.over:
+				w.episodes++
+			}
+			if over {
+				overStates++
+			}
+			w.over = over
+			if breach != "" && len(breaches) < 5 {
+				var b strings.Builder
+				fmt.Fprintf(&b, "%s: %s (cause %s, request %s). History, oldest first:\n", w.name, breach, cause, e.ID)
+				for _, h := range w.history {
+					fmt.Fprintf(&b, "    %-18s %-14s usd %-12s count %-4d over %v\n", h.cause, h.id, h.usd, h.count, h.over)
+				}
+				breaches = append(breaches, b.String())
+			}
 		}
 	}
 
-	// Independent observers outside the lock, for a second opinion.
+	// Independent observers outside the lock, for a second opinion: they
+	// count over-cap samples, which must be explained by late commits.
 	stop := make(chan struct{})
 	var samples, violations atomic.Int64
 	var sampler sync.WaitGroup
@@ -780,16 +837,24 @@ func concurrentCaps(t *testing.T, st Store) {
 	close(stop)
 	sampler.Wait()
 
+	l.mu.Lock()
 	l.afterChange = nil
-	if inLockViolations.Load() > 0 {
-		t.Fatalf("a cap was exceeded in %d of %d states", inLockViolations.Load(), transitions.Load())
+	l.mu.Unlock()
+	if len(breaches) > 0 {
+		t.Fatalf("cap breached:\n%s", strings.Join(breaches, "\n"))
 	}
-	if violations.Load() > 0 {
-		t.Fatalf("%d of %d external samples saw a cap exceeded mid-run", violations.Load(), samples.Load())
+	episodes := 0
+	for _, w := range watch {
+		episodes += w.episodes
 	}
-	if transitions.Load() < 1000 || samples.Load() == 0 {
-		t.Fatalf("only %d state changes and %d samples observed", transitions.Load(), samples.Load())
+	if violations.Load() > 0 && episodes == 0 {
+		t.Fatalf("%d of %d external samples saw a cap exceeded, with no late commit to explain it", violations.Load(), samples.Load())
 	}
+	if transitions < 1000 || samples.Load() == 0 {
+		t.Fatalf("only %d state changes and %d samples observed", transitions, samples.Load())
+	}
+	t.Logf("labelled states: %d; late commits: %d; over-cap episodes: %d (every one opened by a late commit); over-cap states: %d; external over-cap samples: %d of %d",
+		transitions, lateCommits, episodes, overStates, violations.Load(), samples.Load())
 	if len(ledger) == 0 || len(ledger) == workers*opsPerWorker {
 		t.Fatalf("%d of %d reservations succeeded: caps never bit, or never allowed", len(ledger), workers*opsPerWorker)
 	}
@@ -810,8 +875,8 @@ func concurrentCaps(t *testing.T, st Store) {
 			t.Errorf("wallet %s: usage %s, ledger %s (double count or drop)", w, microToDecimal(got), microToDecimal(want[w]))
 		}
 	}
-	t.Logf("%d of %d reservations allowed across %d goroutines; invariant held in all %d states; %d external samples; clock +%s",
-		len(ledger), workers*opsPerWorker, workers, transitions.Load(), samples.Load(), c.Now().Sub(newClock().Now()))
+	t.Logf("%d of %d reservations allowed across %d goroutines; clock +%s",
+		len(ledger), workers*opsPerWorker, workers, c.Now().Sub(newClock().Now()))
 }
 
 func mustUSD(s string) *big.Int {
