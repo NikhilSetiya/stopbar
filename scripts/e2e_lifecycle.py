@@ -114,6 +114,7 @@ keys = {  # name: (secret, tenant, agent, scopes) — scopes are now cosmetic fo
     "ops": ("stopbar_sk_e2e_ops", "test", "", ["approve"]),
     "dual": ("stopbar_sk_e2e_dual", "test", "dual-agent", ["evaluate", "approve"]),  # to try self-approval
     "sdk": ("stopbar_sk_e2e_sdk", "test", "sdk-agent", ["evaluate"]),
+    "rival": ("stopbar_sk_e2e_rival", "rival", "rival-agent", ["evaluate"]),  # another tenant (CS-122)
 }
 K = {n: v[0] for n, v in keys.items()}
 
@@ -149,6 +150,19 @@ with tempfile.TemporaryDirectory() as tmp:
         a1, _ = template(ALLOW, "defi-agent", "req_life_a1")
         s, d = http(addr, "POST", "/v1/evaluate", K["defi"], a1)
         check(s == 200 and d.get("reservation_id") == "req_life_a1" and d.get("token"), f"evaluate reserves: HTTP {s} {codes(d)}")
+        # CS-122 hotfix: a reused request ID never rides on the live reservation.
+        reuse, _ = template(ALLOW, "other-agent", "req_life_a1")
+        reuse["action"] = dict(reuse["action"], tx_nonce="7")  # other bytes, fresh nonce
+        s, d = http(addr, "POST", "/v1/evaluate", K["other"], reuse)
+        check(s == 403 and "DUPLICATE_REQUEST_ID" in codes(d) and not d.get("token"),
+              f"same tenant, reused live id, other payload: refused, no token: HTTP {s} {codes(d)}")
+        rival = lambda rid: dict(template(ALLOW, "rival-agent", rid)[0], tenant="rival")
+        s, d = http(addr, "POST", "/v1/evaluate", K["rival"], rival("req_life_a1"))
+        check(s == 200 and d.get("token"), f"another tenant's same id is its own reservation: HTTP {s} {codes(d)}")
+        s, d = http(addr, "POST", "/v1/evaluate", K["rival"], rival("req_life_r2"))
+        check(s == 403 and "CAP_EXCEEDED" in codes(d), f"...and it was charged to that tenant: HTTP {s} {codes(d)}")
+        s, d = http(addr, "POST", "/v1/actions/req_life_a1/release", K["rival"], {})
+        check(s == 200, f"the other tenant releases its own req_life_a1: HTTP {s} {d}")
         s, d = http(addr, "POST", "/v1/evaluate", K["defi"], template(ALLOW, "defi-agent", "req_life_a2")[0])
         check(s == 403 and "CAP_EXCEEDED" in codes(d), f"the held reservation fills the cap: HTTP {s} {codes(d)}")
         s, d = http(addr, "POST", "/v1/actions/req_life_a1/release", K["other"], {})
@@ -272,7 +286,12 @@ with tempfile.TemporaryDirectory() as tmp:
 
     who = lambda b: (b.get("identity") or {}).get("key_id")
     check(any(who(b) == "ak_defi" for b in find("release", lambda b: b["request_id"] == "req_life_a1")), "release audited with the requester identity")
-    check(len(find("release", lambda b: b["request_id"] == "req_life_a1")) == 1, "the idempotent second release wrote nothing")
+    check(len(find("release", lambda b: b["request_id"] == "req_life_a1" and b.get("tenant") == "test" and not b.get("ignored"))) == 1,
+          "the idempotent second release wrote nothing")
+    check(any(who(b) == "ak_other" for b in find("decision", lambda b: b["decision"]["request_id"] == "req_life_a1" and last_code(b) == "DUPLICATE_REQUEST_ID")),
+          "the reused request id's refusal is audited")
+    check(len(find("release", lambda b: b["request_id"] == "req_life_a1" and b.get("ignored"))) == 1,
+          "the refused evaluation's failure-path release left the live reservation alone, audited")
     check(any(who(b) == "ak_defi" and b["tx_ref"] == tx for b in find("commit", lambda b: b["request_id"] == "req_life_a3")), "commit audited with tx_ref and identity")
     check(any(who(b) == "ak_ops" and (b.get("veto") or {}).get("kid") for b in find("decision", lambda b: last_code(b) == "APPROVAL_REJECTED")),
           "reject audited with the rejecting owner's kid (not an API-key label)")
