@@ -7,7 +7,7 @@ toolchain go1.26.11
 require (
 	github.com/cedar-policy/cedar-go v1.9.2
 	github.com/ethereum/go-ethereum v1.17.10
-	go.etcd.io/bbolt v1.5.0
+	go.etcd.io/bbolt v1.5.1
 )
 
 require (
